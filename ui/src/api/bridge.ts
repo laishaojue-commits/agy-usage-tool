@@ -20,7 +20,7 @@ export interface McpAppBridgeHandlers {
   onHostContextChanged?: (info: McpHostThemeInfo) => void;
 }
 
-const MAX_MCP_TOOLS_IN_FLIGHT = 6;
+const MAX_MCP_TOOLS_IN_FLIGHT = 3;
 
 let mcpApp: App | null = null;
 let mcpConnectPromise: Promise<McpHostThemeInfo | null> | null = null;

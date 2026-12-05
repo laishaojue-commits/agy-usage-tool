@@ -120,8 +120,6 @@ interface AppState {
   usageAccountId: string;
   usageDim: 'tokens' | 'requests';
   usage: UsagePeriodResponse | null;
-  usagePeriodsCache: Partial<Record<UsagePeriodKey, UsagePeriodResponse>>;
-  usagePeriodsCacheAt: number;
   events: UsageEventsResponse | null;
   eventsQuery: string;
   eventsOffset: number;
@@ -162,8 +160,6 @@ const state: AppState = {
   usageAccountId: 'all',
   usageDim: 'tokens',
   usage: null,
-  usagePeriodsCache: {},
-  usagePeriodsCacheAt: 0,
   events: null,
   eventsQuery: '',
   eventsOffset: 0,
@@ -181,11 +177,9 @@ const state: AppState = {
 let toastSeq = 0;
 let searchTimer: number | undefined;
 let focusSyncTimer: number | undefined;
-let lastFocusSyncAt = 0;
 let rafId: number | null = null;
 let pendingPlan: RenderPlan = emptyRenderPlan();
 let viewLoadSeq = 0;
-let usageLoadSeq = 0;
 let contextPollInFlight = false;
 let shellController: AppShellController | null = null;
 
@@ -306,37 +300,10 @@ async function loadStatusAndRuntime() {
   }
 }
 
-const USAGE_PERIOD_CACHE_TTL_MS = 30_000;
-
-function cacheUsagePeriods(periods: Record<UsagePeriodKey, UsagePeriodResponse> | undefined) {
-  if (!periods || typeof periods !== 'object') return;
-  const next: Partial<Record<UsagePeriodKey, UsagePeriodResponse>> = {};
-  for (const key of ['today', '7d', '30d', 'all'] as const) {
-    if (periods[key]?.ok) {
-      next[key] = periods[key];
-    }
-  }
-  if (Object.keys(next).length > 0) {
-    state.usagePeriodsCache = next;
-    state.usagePeriodsCacheAt = Date.now();
-  }
-}
-
-function getCachedUsagePeriod(period: UsagePeriodKey): UsagePeriodResponse | null {
-  if (period === 'session') return null;
-  if (state.usageAccountId !== 'all') return null;
-  if (period === 'all' && state.usageAllConversationId !== 'all') return null;
-  if (Date.now() - state.usagePeriodsCacheAt > USAGE_PERIOD_CACHE_TTL_MS) return null;
-  return state.usagePeriodsCache[period] ?? null;
-}
-
 async function loadDashboard() {
   const res = await ipcCall<DashboardSummaryResponse>({ command: 'dashboard_summary' });
   if (res.ok) {
     state.dashboard = res;
-    if (res.usage?.periods) {
-      cacheUsagePeriods(res.usage.periods);
-    }
   }
 }
 
@@ -395,7 +362,6 @@ async function loadOverviewContextData() {
   const targetId = resolveCurrentConversationId() || undefined;
   const detailRes = await ipcCall<ContextConversationDetailResponse>({
     command: 'context_conversation_detail',
-    includeMembers: false,
     ...(targetId ? { conversationId: targetId } : {}),
   }).catch(() => null);
   if (detailRes?.ok && detailRes.snapshot) {
@@ -492,39 +458,17 @@ function resolveUsageQueryTarget(): { ipcPeriod: UsagePeriodKey; conversationId?
 }
 
 async function loadUsage(force = false, options?: { skipConversationListRefresh?: boolean }) {
-  const seq = ++usageLoadSeq;
-  const requestedPeriod = state.usagePeriod;
   const prevUsageConvId = state.usage?.conversationId ?? null;
-
-  if (!force) {
-    const cachedPeriod = getCachedUsagePeriod(requestedPeriod);
-    if (cachedPeriod) {
-      state.usage = cachedPeriod;
-      if (cachedPeriod.snapshotId && cachedPeriod.snapshotId !== state.activeSnapshotId) {
-        await releaseUsageSnapshot();
-        state.activeSnapshotId = cachedPeriod.snapshotId;
-      }
-      if (requestedPeriod === 'all' && state.contextConversations.length === 0) {
-        await loadConversationsList();
-      }
-      if (seq !== usageLoadSeq) return;
-      scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
-      await loadUsageEvents(false, seq);
-      return;
-    }
-  }
-
   if (
     !options?.skipConversationListRefresh &&
-    ((requestedPeriod === 'session' && !state.explicitConversationId) ||
-      (requestedPeriod === 'all' && (force || state.contextConversations.length === 0)))
+    ((state.usagePeriod === 'session' && !state.explicitConversationId) ||
+      (state.usagePeriod === 'all' && (force || state.contextConversations.length === 0)))
   ) {
     await loadConversationsList();
-    if (seq !== usageLoadSeq) return;
   }
   const target = resolveUsageQueryTarget();
   if (
-    requestedPeriod === 'session' &&
+    state.usagePeriod === 'session' &&
     target.conversationId &&
     prevUsageConvId &&
     target.conversationId !== prevUsageConvId
@@ -538,14 +482,10 @@ async function loadUsage(force = false, options?: { skipConversationListRefresh?
     ...(target.conversationId ? { conversationId: target.conversationId } : {}),
     force,
   });
-  if (seq !== usageLoadSeq) return;
   if (res.ok) {
     state.usage = res;
-    if (res.periods && state.usageAccountId === 'all') {
-      cacheUsagePeriods(res.periods);
-    }
     if (
-      requestedPeriod === 'session' &&
+      state.usagePeriod === 'session' &&
       res.conversationId &&
       !state.explicitConversationId &&
       !state.pinnedConversationId &&
@@ -558,13 +498,11 @@ async function loadUsage(force = false, options?: { skipConversationListRefresh?
       await releaseUsageSnapshot();
       state.activeSnapshotId = res.snapshotId;
     }
-    // Paint summary + charts right away before request-log rows arrive.
-    scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
   }
-  await loadUsageEvents(false, seq);
+  await loadUsageEvents(false);
 }
 
-async function loadUsageEvents(force = false, expectedSeq?: number) {
+async function loadUsageEvents(force = false) {
   const target = resolveUsageQueryTarget();
   const res = await ipcCall<UsageEventsResponse>({
     command: 'usage_events',
@@ -578,7 +516,6 @@ async function loadUsageEvents(force = false, expectedSeq?: number) {
     pinSnapshot: Boolean(state.activeSnapshotId),
     force,
   });
-  if (expectedSeq !== undefined && expectedSeq !== usageLoadSeq) return;
   if (res.ok) {
     state.events = res;
     if (res.snapshot_id) state.activeSnapshotId = res.snapshot_id;
@@ -606,51 +543,26 @@ async function loadAboutPing() {
   }
 }
 
-function hasCachedViewData(view: ViewId): boolean {
-  if (view === 'overview') return Boolean(state.dashboard);
-  if (view === 'context') return Boolean(state.contextSnapshot);
-  if (view === 'usage') return Boolean(state.usage || getCachedUsagePeriod(state.usagePeriod));
-  if (view === 'storage') return Boolean(state.storageScan);
-  return true;
-}
-
 async function loadViewPayload(view: ViewId, force: boolean): Promise<void> {
   if (view === 'overview') {
     await Promise.all([loadDashboard(), loadOverviewContextData()]);
   } else if (view === 'context') {
     await loadContextData();
   } else if (view === 'usage') {
-    const ops: Promise<unknown>[] = [loadUsage(force)];
-    if (force || !state.pricingStatus) {
-      ops.push(loadPricingStatus());
-    }
-    await Promise.all(ops);
+    await Promise.all([loadUsage(force), loadPricingStatus()]);
   } else if (view === 'storage') {
-    if (force || !state.storageScan || state.storageScan.retentionDays !== state.storageRetentionDays) {
-      await loadStorageScan();
-    }
+    await loadStorageScan();
   } else if (view === 'about') {
     await loadAboutPing();
   }
 }
 
-async function refreshCurrentView(
-  force = false,
-  seq = ++viewLoadSeq,
-  options?: { skipInitialRender?: boolean }
-) {
+async function refreshCurrentView(force = false, seq = ++viewLoadSeq) {
   const targetView = state.activeView;
-  const needsLoadingState = force || !hasCachedViewData(targetView);
-  state.loading = needsLoadingState;
-  if (!options?.skipInitialRender) {
-    scheduleRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: false });
-  }
+  state.loading = true;
+  scheduleRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: false });
   try {
-    const ops: Promise<unknown>[] = [loadViewPayload(targetView, force)];
-    if (force || !state.runtimeInfo || !state.status || state.serviceError) {
-      ops.push(loadStatusAndRuntime());
-    }
-    await Promise.all(ops);
+    await Promise.all([loadStatusAndRuntime(), loadViewPayload(targetView, force)]);
   } finally {
     if (seq === viewLoadSeq) {
       state.loading = false;
@@ -664,15 +576,9 @@ async function navigateTo(requestedView: ViewId | string) {
   if (state.activeView === view) return;
   const seq = ++viewLoadSeq;
   state.activeView = view;
-  if (view === 'usage') {
-    const cachedPeriod = getCachedUsagePeriod(state.usagePeriod);
-    if (cachedPeriod) {
-      state.usage = cachedPeriod;
-    }
-  }
-  state.loading = !hasCachedViewData(view);
+  state.loading = true;
   flushRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: true });
-  await refreshCurrentView(false, seq, { skipInitialRender: true });
+  await refreshCurrentView(false, seq);
 }
 
 async function pollStatusSync() {
@@ -691,7 +597,7 @@ async function pollStatusSync() {
 }
 
 async function pollContextSync() {
-  if (contextPollInFlight || state.busyAction !== null) return;
+  if (contextPollInFlight) return;
   const isUsageSession = state.activeView === 'usage' && state.usagePeriod === 'session';
   if (state.activeView !== 'context' && state.activeView !== 'overview' && !isUsageSession) return;
   contextPollInFlight = true;
@@ -953,11 +859,6 @@ function attachEvents() {
       if (p !== state.usagePeriod) {
         state.usagePeriod = p;
         state.eventsOffset = 0;
-        const cachedPeriod = getCachedUsagePeriod(p);
-        if (cachedPeriod) {
-          state.usage = cachedPeriod;
-        }
-        flushRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
         void loadUsage(false).then(() => {
           scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
         });
@@ -1254,35 +1155,28 @@ async function bootstrap() {
   }
 
   // Periodic light status & active context sync (no DOM write unless fingerprint changed)
-  let statusPollTick = 0;
   window.setInterval(() => {
     if (document.hidden) return;
-    statusPollTick++;
-    if (state.serviceError || statusPollTick % 4 === 0) {
-      void pollStatusSync();
-    }
+    void pollStatusSync();
     void pollContextSync();
-  }, 8000);
+  }, 5000);
 
-  const scheduleFocusSync = (delayMs: number, minGapMs = 0) => {
+  const scheduleFocusSync = (delayMs: number) => {
     if (document.hidden) return;
-    const now = Date.now();
-    if (minGapMs > 0 && now - lastFocusSyncAt < minGapMs) return;
     window.clearTimeout(focusSyncTimer);
     focusSyncTimer = window.setTimeout(() => {
       if (!document.hidden) {
-        lastFocusSyncAt = Date.now();
         void pollContextSync();
       }
     }, delayMs);
   };
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-      scheduleFocusSync(300, 0);
+      scheduleFocusSync(300);
     }
   });
   window.addEventListener('focus', () => {
-    scheduleFocusSync(150, 2500);
+    scheduleFocusSync(150);
   });
 }
 

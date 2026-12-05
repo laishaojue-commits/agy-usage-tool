@@ -242,12 +242,9 @@ async function ensureContext() {
       return payload;
     }
 
-    let officialModelsSynced = false;
-    async function syncActiveOfficialModelsToUsageManager(force = false) {
-      if (officialModelsSynced && !force) return;
+    async function syncActiveOfficialModelsToUsageManager() {
       try {
         await buildPricingCatalogPayload();
-        officialModelsSynced = true;
       } catch {}
     }
 
@@ -431,12 +428,9 @@ async function ensureContext() {
           typeof parsed.conversationId === 'string' && parsed.conversationId.trim()
             ? parsed.conversationId.trim()
             : undefined;
-        const includeMembers = parsed.includeMembers !== false;
         return {
           ok: true,
-          snapshot: await contextService.getConversationContextSnapshot(conversationId, {
-            includeMembers,
-          }),
+          snapshot: await contextService.getConversationContextSnapshot(conversationId),
         };
       }
 
@@ -502,8 +496,7 @@ async function ensureContext() {
               Number(parsed.limit),
               Boolean(parsed.force),
               targetAccountId,
-              scopeLabel,
-              typeof parsed.snapshotId === 'string' ? parsed.snapshotId : undefined
+              scopeLabel
             )),
           };
         }

@@ -867,7 +867,7 @@ export class ConversationContextService {
         );
         return bTs - aTs;
       });
-      const candidatePool = topLevelRows.slice(0, Math.max(limit + 15, 45));
+      const candidatePool = topLevelRows.slice(0, Math.max(limit * 3, 60));
 
       const items: ConversationContextSummaryItem[] = [];
       const focusCandidates: FocusCandidateMeta[] = [];
@@ -1029,22 +1029,17 @@ export class ConversationContextService {
   }
 
   public async getConversationContextSnapshot(
-    conversationId?: string,
-    options?: { includeMembers?: boolean }
+    conversationId?: string
   ): Promise<ConversationContextSnapshot> {
     const requestedId =
       typeof conversationId === 'string' && SAFE_CONVERSATION_ID_RE.test(conversationId.trim())
         ? conversationId.trim().toLowerCase()
         : '';
-    const includeMembers = options?.includeMembers !== false;
-    const flightKey = `${requestedId || '__recommended__'}|${includeMembers ? 'full' : 'main'}`;
+    const flightKey = requestedId || '__recommended__';
     const existing = this.inFlightSnapshots.get(flightKey);
     if (existing) return existing;
 
-    const op = this.computeConversationContextSnapshot(
-      requestedId || undefined,
-      includeMembers
-    ).finally(() => {
+    const op = this.computeConversationContextSnapshot(requestedId || undefined).finally(() => {
       if (this.inFlightSnapshots.get(flightKey) === op) {
         this.inFlightSnapshots.delete(flightKey);
       }
@@ -1054,8 +1049,7 @@ export class ConversationContextService {
   }
 
   private async computeConversationContextSnapshot(
-    requestedId?: string,
-    includeMembers = true
+    requestedId?: string
   ): Promise<ConversationContextSnapshot> {
     const [index, listRes] = await Promise.all([
       this.loadSummariesIndex(),
@@ -1073,7 +1067,7 @@ export class ConversationContextService {
         const fallbackList = await this.listRecentConversations({ limit: 30 });
         const fallbackId = fallbackList.focusedId || fallbackList.recommendedId;
         if (fallbackId && fallbackId !== requestedId) {
-          return this.computeConversationContextSnapshot(fallbackId, includeMembers);
+          return this.computeConversationContextSnapshot(fallbackId);
         }
       }
       return emptyContextSnapshot();
@@ -1112,66 +1106,6 @@ export class ConversationContextService {
     }
     for (const explicitCid of this.engine.getCachedDiscoveredChildIds(targetId, mainDbStat.dbPath)) {
       enqueueDescendant(explicitCid, targetId);
-    }
-
-    const mainDetail = extractContextDetail(mainMetrics);
-    const mainTokens = extractTokensSummary(mainMetrics);
-
-    if (!includeMembers) {
-      let runningCount = 0;
-      let waitingCount = 0;
-      let completedCount = 0;
-      let latestDescendantTs = mainLastActiveAt;
-      for (const entry of candidateOrder) {
-        const dRow = index.byId.get(entry.conversationId);
-        const dTs = dRow
-          ? Math.max(parseTimestampMs(dRow.lastModifiedRaw), parseTimestampMs(dRow.lastUserInputRaw))
-          : 0;
-        if (dTs > latestDescendantTs) latestDescendantTs = dTs;
-        const dStatus = classifyConversationStatus(dRow, null, dTs || mainLastActiveAt, nowMs);
-        if (dStatus === 'running') runningCount++;
-        else if (dStatus === 'waiting') waitingCount++;
-        else completedCount++;
-      }
-      const overallStatus: ConversationRunStatus =
-        mainSelfStatus === 'running' || runningCount > 0
-          ? 'running'
-          : mainSelfStatus === 'waiting' || waitingCount > 0
-          ? 'waiting'
-          : 'completed';
-      const summarySwarmTotals: SwarmTotalsSnapshot | null =
-        candidateOrder.length > 0
-          ? {
-              memberCount: candidateOrder.length,
-              evaluatedMemberCount: 0,
-              runningCount,
-              waitingCount,
-              completedCount,
-              totalTokens: mainTokens.totalTokens,
-              totalTokensCompact: mainTokens.totalTokensCompact,
-              uncachedInputTokens: mainTokens.uncachedInputTokens,
-              cachedReadTokens: mainTokens.cachedReadTokens,
-              cacheWriteTokens: mainTokens.cacheWriteTokens,
-              outputTokens: mainTokens.outputTokens,
-              totalSteps: mainMetrics.session.steps,
-              cacheHitRate: mainTokens.cacheHitRate,
-              cacheHitRateFormatted: mainTokens.cacheHitRateFormatted,
-            }
-          : null;
-      return {
-        available: true,
-        conversationId: targetId,
-        title: deriveTitleFromSummary(mainSummary, targetId),
-        status: overallStatus,
-        lastActiveAt: latestDescendantTs,
-        updatedAt: nowMs,
-        steps: mainMetrics.session.steps,
-        turns: mainMetrics.session.turns,
-        main: mainDetail,
-        mainTokens,
-        members: [],
-        swarmTotals: summarySwarmTotals,
-      };
     }
 
     // Prioritize running/waiting/not-killed and most recently active members when > 20 members exist.
@@ -1277,6 +1211,9 @@ export class ConversationContextService {
       return b.lastActiveAt - a.lastActiveAt;
     });
 
+    const mainDetail = extractContextDetail(mainMetrics);
+    const mainTokens = extractTokensSummary(mainMetrics);
+
     let runningCount = 0;
     let waitingCount = 0;
     let completedCount = 0;
@@ -1381,17 +1318,8 @@ export class ConversationContextService {
     memberCount: number;
     dbFileNames: string[];
   }> {
-    const requestedId =
-      typeof conversationId === 'string' && SAFE_CONVERSATION_ID_RE.test(conversationId.trim())
-        ? conversationId.trim().toLowerCase()
-        : '';
-    const [index, listRes] = await Promise.all([
-      this.loadSummariesIndex(),
-      requestedId ? Promise.resolve(null) : this.listRecentConversations({ limit: 30 }),
-    ]);
-
-    let targetId = requestedId || listRes?.focusedId || listRes?.recommendedId || null;
-    if (!targetId) {
+    const snap = await this.getConversationContextSnapshot(conversationId);
+    if (!snap.available || !snap.conversationId) {
       return {
         rootConversationId: null,
         title: '',
@@ -1400,88 +1328,17 @@ export class ConversationContextService {
         dbFileNames: [],
       };
     }
-
-    let mainDbStat = await this.statConversationDb(targetId);
-    if (!mainDbStat.exists || !mainDbStat.dbPath) {
-      if (requestedId) {
-        const fallbackList = await this.listRecentConversations({ limit: 30 });
-        const fallbackId = fallbackList.focusedId || fallbackList.recommendedId;
-        if (fallbackId && fallbackId !== requestedId) {
-          targetId = fallbackId;
-          mainDbStat = await this.statConversationDb(targetId);
-        }
-      }
-      if (!mainDbStat.exists || !mainDbStat.dbPath) {
-        return {
-          rootConversationId: null,
-          title: '',
-          status: 'completed',
-          memberCount: 0,
-          dbFileNames: [],
-        };
-      }
+    const ids = new Set<string>([snap.conversationId.trim().toLowerCase()]);
+    for (const member of snap.members) {
+      const cid = member.conversationId?.trim().toLowerCase();
+      if (cid && SAFE_CONVERSATION_ID_RE.test(cid)) ids.add(cid);
     }
-
-    const nowMs = Date.now();
-    const mainSummary = index.byId.get(targetId);
-    const mainSummaryTs = mainSummary
-      ? Math.max(
-          parseTimestampMs(mainSummary.lastModifiedRaw),
-          parseTimestampMs(mainSummary.lastUserInputRaw)
-        )
-      : 0;
-    const mainLastActiveAt = Math.max(mainDbStat.mtimeMs, mainSummaryTs);
-    const mainSelfStatus = classifyConversationStatus(mainSummary, null, mainLastActiveAt, nowMs);
-
-    const descendantIds: string[] = [];
-    const seen = new Set<string>([targetId]);
-    const enqueue = (rawId: string) => {
-      const cid = rawId.trim().toLowerCase();
-      if (!SAFE_CONVERSATION_ID_RE.test(cid) || seen.has(cid)) return;
-      seen.add(cid);
-      descendantIds.push(cid);
-    };
-    for (const d of this.collectSummaryDescendants(targetId, index)) {
-      enqueue(d.conversationId);
-    }
-    for (const explicitCid of this.engine.getCachedDiscoveredChildIds(targetId, mainDbStat.dbPath)) {
-      enqueue(explicitCid);
-    }
-
-    const existingMemberIds: string[] = [];
-    let runningChildren = 0;
-    let waitingChildren = 0;
-    for (let i = 0; i < descendantIds.length; i += 24) {
-      const batch = descendantIds.slice(i, i + 24);
-      const stats = await Promise.all(batch.map((cid) => this.statConversationDb(cid)));
-      for (let j = 0; j < batch.length; j++) {
-        const cid = batch[j]!;
-        const st = stats[j]!;
-        if (!st.exists) continue;
-        existingMemberIds.push(cid);
-        const dRow = index.byId.get(cid);
-        const dTs = dRow
-          ? Math.max(parseTimestampMs(dRow.lastModifiedRaw), parseTimestampMs(dRow.lastUserInputRaw))
-          : 0;
-        const dStatus = classifyConversationStatus(dRow, null, Math.max(st.mtimeMs, dTs), nowMs);
-        if (dStatus === 'running') runningChildren++;
-        else if (dStatus === 'waiting') waitingChildren++;
-      }
-    }
-
-    const overallStatus: ConversationRunStatus =
-      mainSelfStatus === 'running' || runningChildren > 0
-        ? 'running'
-        : mainSelfStatus === 'waiting' || waitingChildren > 0
-        ? 'waiting'
-        : 'completed';
-
     return {
-      rootConversationId: targetId,
-      title: deriveTitleFromSummary(mainSummary, targetId),
-      status: overallStatus,
-      memberCount: existingMemberIds.length,
-      dbFileNames: [targetId, ...existingMemberIds].map((id) => `${id}.db`),
+      rootConversationId: snap.conversationId,
+      title: snap.title,
+      status: snap.status,
+      memberCount: snap.members.length,
+      dbFileNames: [...ids].map((id) => `${id}.db`),
     };
   }
 }

@@ -1,6 +1,5 @@
 import { ALLOWED_DATA_DIRECTORY_NAMES, type DataDirectoryName } from './data-directory.js';
 import { createHash } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { readBoundedText } from './files.js';
@@ -823,168 +822,6 @@ export class LocalUsageStatsManager {
     return filtered;
   }
 
-  private async collectConversationEvents(
-    dbFileNames: readonly string[],
-    forceRefresh: boolean,
-    accountId?: string
-  ): Promise<{
-    events: GenerationEvent[];
-    rawPricing: Record<string, ApiPricingEntry>;
-    pricing: Record<string, ApiPricing>;
-    generatedAt: number;
-    availability: TokenUsageSummary['availability'];
-    targetDbCount: number;
-    failedDatabasesCount: number;
-    skippedLargeRecords: number;
-    generationsScanned: number;
-  }> {
-    const cleanFiles = [
-      ...new Set(
-        dbFileNames.map((f) => basename(String(f || '').trim()).toLowerCase()).filter(Boolean)
-      ),
-    ];
-    const targetSet = new Set(cleanFiles);
-    const now = Math.floor(Date.now() / 1000);
-    const accKey = accountId || 'all';
-
-    // Fast path A: reuse warm full-workspace snapshot when not force-refreshing.
-    if (!forceRefresh) {
-      const cachedByAcc = this.cachedSummariesByAccount.get(accKey);
-      if (cachedByAcc && Date.now() < cachedByAcc.expiresAt && this.periodKey === this.calendarKey()) {
-        const snap = cachedByAcc.data.snapshot_id
-          ? this.snapshots.get(cachedByAcc.data.snapshot_id)
-          : undefined;
-        if (snap && snap.expires >= Date.now()) {
-          const events = this.filterEventsForConversation(snap.events, cleanFiles, accountId);
-          return {
-            events,
-            rawPricing: snap.rawPricing,
-            pricing: snap.prices,
-            generatedAt: cachedByAcc.data.generated_at,
-            availability: cachedByAcc.data.availability,
-            targetDbCount: targetSet.size,
-            failedDatabasesCount: 0,
-            skippedLargeRecords: 0,
-            generationsScanned: events.length,
-          };
-        }
-      }
-    }
-
-    // Fast path B: scan ONLY the target conversation family's .db files (1-20 files) instead of the entire workspace.
-    const candidatePaths: string[] = [];
-    if (cleanFiles.length > 0) {
-      const checks: Array<{ fullPath: string }> = [];
-      for (const dirName of this.dataDirectoryNames) {
-        for (const fileName of cleanFiles) {
-          checks.push({ fullPath: join(this.geminiDir, dirName, 'conversations', fileName) });
-        }
-      }
-      const stats = await Promise.all(
-        checks.map((c) => lstat(c.fullPath).catch(() => null))
-      );
-      for (let i = 0; i < checks.length; i++) {
-        const st = stats[i];
-        if (st && st.isFile() && !st.isSymbolicLink()) {
-          candidatePaths.push(checks[i]!.fullPath);
-        }
-      }
-    }
-
-    const rawEvents: GenerationEvent[] = [];
-    let generationsScanned = 0;
-    let skippedLargeRecords = 0;
-    let failedDatabasesCount = 0;
-    let nextIdx = 0;
-    const workers = Math.min(8, candidatePaths.length);
-    await Promise.all(
-      Array.from({ length: workers }, async () => {
-        while (nextIdx < candidatePaths.length) {
-          const dbPath = candidatePaths[nextIdx++]!;
-          const cachedEntry = this.fileCache.get(dbPath);
-          const bypassFileCache = Boolean(cachedEntry && !isFileCacheEntryReusable(cachedEntry));
-          const res = await this.scanDatabaseEvents(dbPath, bypassFileCache);
-          for (const ev of res.events) rawEvents.push(ev);
-          generationsScanned += res.generationsScanned;
-          skippedLargeRecords += res.skippedLargeRecords;
-          if (res.hasError) failedDatabasesCount++;
-        }
-      })
-    );
-
-    await this.loadArchivedEvents();
-    await this.loadUsageLedger();
-
-    const seenEventKeys = new Set<string>();
-    const seenDbLegacyKeys = new Set<string>();
-    const dedupedEvents: GenerationEvent[] = [];
-    const pushIfUnique = (ev: GenerationEvent) => {
-      if (ev.event_key) {
-        if (seenEventKeys.has(ev.event_key)) return;
-        seenEventKeys.add(ev.event_key);
-      }
-      if (ev.legacy_event_key) {
-        const dbFile = typeof ev.db_file === 'string' ? ev.db_file.toLowerCase() : '';
-        const sig = `${dbFile}:${ev.legacy_event_key}`;
-        if (seenDbLegacyKeys.has(sig)) return;
-        seenDbLegacyKeys.add(sig);
-      }
-      dedupedEvents.push(ev);
-    };
-
-    for (const ev of rawEvents) pushIfUnique(ev);
-
-    if (targetSet.size > 0 && this.archivedByDb.size > 0) {
-      const allowedDirs = new Set<string>(this.dataDirectoryNames);
-      for (const [archKey, archEntry] of this.archivedByDb.entries()) {
-        const slashIdx = archKey.indexOf('/');
-        const dirName = slashIdx > 0 ? archKey.slice(0, slashIdx) : 'antigravity';
-        const base = basename(archKey).toLowerCase();
-        if (!allowedDirs.has(dirName) || !targetSet.has(base)) continue;
-        for (const ev of archEntry.events) {
-          pushIfUnique({ ...ev, db_file: base });
-        }
-      }
-    }
-
-    if (targetSet.size > 0 && this.usageLedgerEvents.size > 0) {
-      const liveFiles = new Set(candidatePaths.map((p) => basename(p).toLowerCase()));
-      for (const ledgerEv of this.usageLedgerEvents.values()) {
-        const dbFile = typeof ledgerEv.db_file === 'string' ? ledgerEv.db_file.toLowerCase() : '';
-        if (!dbFile || !targetSet.has(dbFile)) continue;
-        if (!ledgerEv.source_id && liveFiles.has(dbFile)) continue;
-        pushIfUnique(ledgerEv);
-      }
-    }
-
-    const filteredEvents = this.filterEventsForConversation(dedupedEvents, cleanFiles, accountId);
-    filteredEvents.sort(
-      (a, b) => a.timestamp_seconds - b.timestamp_seconds || (a.event_key ?? '').localeCompare(b.event_key ?? '')
-    );
-
-    const rawPricing = await this.getBillingPricingTable();
-    await this.loadRateLocks();
-    const pricing = this.resolvePricingTableFromRaw(rawPricing, now);
-    const availability: TokenUsageSummary['availability'] =
-      failedDatabasesCount > 0 && filteredEvents.length === 0
-        ? 'unavailable'
-        : failedDatabasesCount > 0 || skippedLargeRecords > 0
-        ? 'partial'
-        : 'complete';
-
-    return {
-      events: filteredEvents,
-      rawPricing,
-      pricing,
-      generatedAt: now,
-      availability,
-      targetDbCount: targetSet.size,
-      failedDatabasesCount,
-      skippedLargeRecords,
-      generationsScanned,
-    };
-  }
-
   /** 按当前对话及其子智能体的 .db 文件集合汇总隔离的 Token 与费用统计。 */
   async getConversationUsageSummary(
     dbFileNames: readonly string[],
@@ -997,13 +834,16 @@ export class LocalUsageStatsManager {
   }> {
     const forceRefresh = Boolean(options?.forceRefresh);
     const accountId = options?.accountId;
-    const collected = await this.collectConversationEvents(dbFileNames, forceRefresh, accountId);
-    const sessionEvents = collected.events;
-    const targetDbCount = collected.targetDbCount;
+    const baseSummary = await this.getUsageSummary(forceRefresh, accountId);
+    const snap = baseSummary.snapshot_id ? this.snapshots.get(baseSummary.snapshot_id) : undefined;
+    const sessionEvents = this.filterEventsForConversation(snap?.events ?? [], dbFileNames, accountId);
+    const targetDbCount = new Set(
+      dbFileNames.map((f) => basename(String(f || '').trim()).toLowerCase()).filter(Boolean)
+    ).size;
 
-    const now = collected.generatedAt;
-    const rawPricing = collected.rawPricing;
-    const pricing = collected.pricing;
+    const now = Math.floor(Date.now() / 1000);
+    const rawPricing = snap?.rawPricing ?? (await this.getBillingPricingTable());
+    const pricing = snap?.prices ?? this.resolvePricingTableFromRaw(rawPricing, now);
     const calKey = this.calendarKey();
     const accKey = accountId || 'all';
     const accountMap = new Map<string, AvailableAccountUsageOption>();
@@ -1044,30 +884,17 @@ export class LocalUsageStatsManager {
       lastDiscoveredDatabaseCount: targetDbCount,
       cachedDatabasesCount: 0,
       liveEventsCount: sessionEvents.length,
-      generationsScanned: collected.generationsScanned,
-      skippedLargeRecords: collected.skippedLargeRecords,
-      failedDatabasesCount: collected.failedDatabasesCount,
+      generationsScanned: sessionEvents.length,
+      skippedLargeRecords: 0,
+      failedDatabasesCount: 0,
       diagnostics: [],
       ledgerCorrupt: this.ledgerCorrupt,
       archivedUnavailable: this.archivedUnavailable,
       storageWarnings: new Set(),
       pricingWarnings: [...this.pricingWarnings],
     });
-    const familySig = createHash('sha256')
-      .update([...dbFileNames].map((f) => basename(String(f || '').trim()).toLowerCase()).sort().join('|'))
-      .digest('hex')
-      .slice(0, 10);
-    summary.snapshot_id = `sess-${familySig}-${summary.snapshot_id}`;
+    summary.snapshot_id = baseSummary.snapshot_id;
     summary.scan_scope_description = options?.scopeLabel || summary.scan_scope_description;
-    this.snapshots.set(summary.snapshot_id, {
-      events: sessionEvents,
-      prices: pricing,
-      rawPricing,
-      summary,
-      expires: Date.now() + 600_000,
-      pins: 0,
-    });
-    this.pruneSnapshots();
 
     const distinctDates = new Set<string>();
     for (const ev of sessionEvents) {
@@ -1138,39 +965,18 @@ export class LocalUsageStatsManager {
     limit = 200,
     force = false,
     accountId?: string,
-    scopeLabel?: string,
-    snapshotId?: string
+    scopeLabel?: string
   ) {
+    const baseSummary = await this.getUsageSummary(force, accountId);
+    const snap = baseSummary.snapshot_id ? this.snapshots.get(baseSummary.snapshot_id) : undefined;
+    if (!snap || snap.expires < Date.now()) throw Error(bt('usage.err.snapshot_expired'));
     const matcher = createModelQueryMatcher(query.slice(0, 200));
-    const existingSnap = !force && snapshotId ? this.snapshots.get(snapshotId) : undefined;
-    let baseEvents: GenerationEvent[];
-    let pricingSource: Record<string, ApiPricingEntry> | Record<string, ApiPricing>;
-    let generatedAt: number;
-    let resolvedSnapshotId: string;
-    let availability: TokenUsageSummary['availability'];
-    let fallbackScope: string;
-
-    if (existingSnap && existingSnap.expires >= Date.now()) {
-      existingSnap.expires = Date.now() + 600_000;
-      baseEvents = this.filterEventsForConversation(existingSnap.events, dbFileNames, accountId);
-      pricingSource = existingSnap.rawPricing ?? existingSnap.prices;
-      generatedAt = existingSnap.summary.generated_at;
-      resolvedSnapshotId = existingSnap.summary.snapshot_id ?? snapshotId!;
-      availability = existingSnap.summary.availability;
-      fallbackScope = existingSnap.summary.scan_scope_description ?? '';
-    } else {
-      const collected = await this.collectConversationEvents(dbFileNames, force, accountId);
-      baseEvents = collected.events;
-      pricingSource = collected.rawPricing ?? collected.pricing;
-      generatedAt = collected.generatedAt;
-      resolvedSnapshotId = snapshotId || '';
-      availability = collected.availability;
-      fallbackScope = scopeLabel || '';
-    }
-
-    const events = baseEvents.filter((e) => matcher(e.model));
+    const events = this.filterEventsForConversation(snap.events, dbFileNames, accountId).filter((e) =>
+      matcher(e.model)
+    );
     const safeOffset = Math.max(0, Math.floor(offset) || 0);
     const safeLimit = Math.min(500, Math.max(1, Math.floor(limit) || 200));
+    const pricingSource = snap.rawPricing ?? snap.prices;
     const rows = events.slice().reverse().slice(safeOffset, safeOffset + safeLimit).map((e) => {
       const price = this.resolvePricing(pricingSource, e.model, e.timestamp_seconds);
       const cost = this.lockedCost(e, price);
@@ -1182,10 +988,10 @@ export class LocalUsageStatsManager {
       total: events.length,
       offset: safeOffset,
       limit: safeLimit,
-      generated_at: generatedAt,
-      snapshot_id: resolvedSnapshotId,
-      availability,
-      scope: scopeLabel || fallbackScope,
+      generated_at: baseSummary.generated_at,
+      snapshot_id: baseSummary.snapshot_id,
+      availability: baseSummary.availability,
+      scope: scopeLabel || baseSummary.scan_scope_description,
     };
   }
 
@@ -1224,7 +1030,7 @@ export class LocalUsageStatsManager {
     const accKey = accountId || 'all';
     const nowMs = Date.now();
     const cachedByAcc = this.cachedSummariesByAccount.get(accKey);
-    if (!forceRefresh && cachedByAcc && nowMs < cachedByAcc.expiresAt && this.periodKey === this.calendarKey()) {
+    if (!forceRefresh && cachedByAcc && nowMs < cachedByAcc.expiresAt && this.periodKey === this.calendarKey() && cachedByAcc.data.failed_databases_count === 0) {
       return cachedByAcc.data;
     }
 
@@ -1451,7 +1257,7 @@ export class LocalUsageStatsManager {
     if (aggKey) {
       this.lastAggregationKeysByAccount.set(accKey, aggKey);
     }
-    this.cachedSummariesByAccount.set(accKey, { data: summary, expiresAt: Date.now() + (failedDatabasesCount > 0 ? 5000 : 30000) });
+    this.cachedSummariesByAccount.set(accKey, { data: summary, expiresAt: Date.now() + (failedDatabasesCount > 0 ? 2000 : 30000) });
     if (!this.snapshots.has(summary.snapshot_id!)) {
       this.snapshots.set(summary.snapshot_id!, { events: allEvents, prices: pricing, rawPricing, summary, expires: Date.now()+600000, pins: 0 });
     } else {
