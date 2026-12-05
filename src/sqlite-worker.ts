@@ -880,12 +880,15 @@ export interface SummariesContextSummaryRow {
   lastUserInputRaw: unknown;
   workspaceUris: string;
   status: string;
+  source: string;
   agentName: string;
   parentConversationId: string;
   nestingDepth: number;
   notFullyIdle: boolean;
   killed: boolean;
   appDataDir: string;
+  lastUserViewMs: number;
+  archived: boolean;
 }
 
 export interface SummariesContextQueryResult {
@@ -902,6 +905,113 @@ function toSafeBoolFlag(raw: unknown): boolean {
     return low === '1' || low === 'true';
   }
   return false;
+}
+
+const MAX_RAW_SUMMARY_BYTES = 262_144;
+const MIN_VALID_UNIX_SEC = 946_684_800;
+
+function parseSummaryTimestampMs(buf: Uint8Array, maxValidSec: number): number {
+  const cursor = { pos: 0 };
+  let seconds = 0;
+  let nanos = 0;
+  while (cursor.pos < buf.length) {
+    let tagNum: number;
+    try {
+      tagNum = Number(decodeVarint64(buf, cursor));
+    } catch {
+      break;
+    }
+    if (!tagNum) break;
+    const fn = tagNum >>> 3;
+    const wt = tagNum & 0x07;
+    if (wt === 0 && (fn === 1 || fn === 2)) {
+      let val: number;
+      try {
+        val = Number(decodeVarint64(buf, cursor));
+      } catch {
+        break;
+      }
+      if (fn === 1) seconds = val;
+      else nanos = val;
+    } else if (!skipProtobufField(buf, cursor, wt)) {
+      break;
+    }
+  }
+  if (!Number.isFinite(seconds) || seconds < MIN_VALID_UNIX_SEC || seconds > maxValidSec) {
+    return 0;
+  }
+  const safeNanos = Number.isFinite(nanos) ? Math.max(0, Math.min(999_999_999, Math.floor(nanos))) : 0;
+  return seconds * 1000 + Math.floor(safeNanos / 1e6);
+}
+
+function parseSummaryAnnotationsMeta(
+  raw: unknown,
+  maxValidSec: number
+): { lastUserViewMs: number; archived: boolean } {
+  if (!(raw instanceof Uint8Array) || raw.byteLength === 0 || raw.byteLength > MAX_RAW_SUMMARY_BYTES) {
+    return { lastUserViewMs: 0, archived: false };
+  }
+  let lastUserViewMs = 0;
+  let archived = false;
+  const cursor = { pos: 0 };
+  while (cursor.pos < raw.length) {
+    let tagNum: number;
+    try {
+      tagNum = Number(decodeVarint64(raw, cursor));
+    } catch {
+      break;
+    }
+    if (!tagNum) break;
+    const fn = tagNum >>> 3;
+    const wt = tagNum & 0x07;
+    if (fn === 15 && wt === 2) {
+      let len: number;
+      try {
+        len = Number(decodeVarint64(raw, cursor));
+      } catch {
+        break;
+      }
+      if (!Number.isSafeInteger(len) || len < 0 || cursor.pos + len > raw.length) break;
+      const annBuf = raw.subarray(cursor.pos, cursor.pos + len);
+      cursor.pos += len;
+      const annCursor = { pos: 0 };
+      while (annCursor.pos < annBuf.length) {
+        let annTag: number;
+        try {
+          annTag = Number(decodeVarint64(annBuf, annCursor));
+        } catch {
+          break;
+        }
+        if (!annTag) break;
+        const annFn = annTag >>> 3;
+        const annWt = annTag & 0x07;
+        if (annFn === 4 && annWt === 0) {
+          try {
+            archived = Number(decodeVarint64(annBuf, annCursor)) !== 0;
+          } catch {
+            break;
+          }
+        } else if (annFn === 7 && annWt === 2) {
+          let tsLen: number;
+          try {
+            tsLen = Number(decodeVarint64(annBuf, annCursor));
+          } catch {
+            break;
+          }
+          if (!Number.isSafeInteger(tsLen) || tsLen < 0 || annCursor.pos + tsLen > annBuf.length) break;
+          const tsBuf = annBuf.subarray(annCursor.pos, annCursor.pos + tsLen);
+          annCursor.pos += tsLen;
+          const parsedMs = parseSummaryTimestampMs(tsBuf, maxValidSec);
+          if (parsedMs > lastUserViewMs) lastUserViewMs = parsedMs;
+        } else if (!skipProtobufField(annBuf, annCursor, annWt)) {
+          break;
+        }
+      }
+    } else if (!skipProtobufField(raw, cursor, wt)) {
+      break;
+    }
+  }
+  return { lastUserViewMs, archived };
 }
 
 function executeSummariesContextQuery(req: SummariesContextQueryRequest): SummariesContextQueryResult {
@@ -945,17 +1055,23 @@ function executeSummariesContextQuery(req: SummariesContextQueryRequest): Summar
           cols.has('last_user_input_time') ? 'last_user_input_time' : 'NULL AS last_user_input_time',
           cols.has('workspace_uris') ? 'workspace_uris' : "'' AS workspace_uris",
           cols.has('status') ? 'status' : "'' AS status",
+          cols.has('source') ? 'source' : "'' AS source",
           cols.has('agent_name') ? 'agent_name' : "'' AS agent_name",
           parentCol ? `${parentCol} AS parent_conversation_id` : "'' AS parent_conversation_id",
           cols.has('nesting_depth') ? 'nesting_depth' : '0 AS nesting_depth',
           cols.has('not_fully_idle') ? 'not_fully_idle' : '0 AS not_fully_idle',
           cols.has('killed') ? 'killed' : '0 AS killed',
           hasAppDataDirColumn ? 'app_data_dir' : "'' AS app_data_dir",
+          cols.has('raw_summary')
+            ? `CASE WHEN length(raw_summary) <= ${MAX_RAW_SUMMARY_BYTES} THEN raw_summary ELSE NULL END AS raw_summary`
+            : 'NULL AS raw_summary',
         ];
+        const maxValidSec = Math.floor(Date.now() / 1000) + 86_400 * 7;
         const rows = db.prepare(`SELECT ${selectExprs.join(', ')} FROM conversation_summaries`).all() as Array<Record<string, unknown>>;
         for (const r of rows) {
           const cid = String(r.conversation_id ?? '').trim().toLowerCase();
           if (!cid) continue;
+          const annMeta = parseSummaryAnnotationsMeta(r.raw_summary, maxValidSec);
           summaries.push({
             conversationId: cid,
             title: String(r.title ?? '').trim(),
@@ -965,12 +1081,15 @@ function executeSummariesContextQuery(req: SummariesContextQueryRequest): Summar
             lastUserInputRaw: r.last_user_input_time ?? null,
             workspaceUris: String(r.workspace_uris ?? '').trim(),
             status: String(r.status ?? '').trim(),
+            source: String(r.source ?? '').trim(),
             agentName: String(r.agent_name ?? '').trim(),
             parentConversationId: String(r.parent_conversation_id ?? '').trim().toLowerCase(),
             nestingDepth: Number.isFinite(Number(r.nesting_depth)) ? Math.max(0, Math.floor(Number(r.nesting_depth))) : 0,
             notFullyIdle: toSafeBoolFlag(r.not_fully_idle),
             killed: toSafeBoolFlag(r.killed),
             appDataDir: String(r.app_data_dir ?? '').trim().toLowerCase(),
+            lastUserViewMs: annMeta.lastUserViewMs,
+            archived: annMeta.archived,
           });
         }
       }

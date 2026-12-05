@@ -366,6 +366,7 @@ export class AppShellController {
     }
 
     if (resetScroll) {
+      this.viewHostEl.className = 'gb-view-host gb-view-enter';
       this.viewHostEl.innerHTML = options.html;
       this.lastViewHtml = options.html;
       this.resetScrollToTop();
@@ -375,6 +376,7 @@ export class AppShellController {
     const scrollSnap = this.captureScroll();
     const searchSnap = this.captureSearchFocus();
 
+    this.viewHostEl.className = 'gb-view-host';
     this.viewHostEl.innerHTML = options.html;
     this.lastViewHtml = options.html;
 

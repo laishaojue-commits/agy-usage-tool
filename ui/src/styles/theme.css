@@ -326,7 +326,7 @@ body {
   min-width: 0;
 }
 
-.gb-view-host > * {
+.gb-view-host.gb-view-enter > * {
   animation: gb-view-in 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 

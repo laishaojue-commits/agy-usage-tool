@@ -103,8 +103,11 @@ interface AppState {
   dashboard: DashboardSummaryResponse | null;
   contextConversations: ConversationContextSummaryItem[];
   contextRecommendedId: string | null;
+  contextFocusedId: string | null;
+  explicitConversationId: string | null;
   pinnedConversationId: string | null;
   selectedConversationId: string | null;
+  contextManualSelection: boolean;
   contextAutoTrack: boolean;
   inConversationSurface: boolean;
   overviewContextSnapshot: ConversationContextSnapshot | null;
@@ -117,6 +120,8 @@ interface AppState {
   usageAccountId: string;
   usageDim: 'tokens' | 'requests';
   usage: UsagePeriodResponse | null;
+  usagePeriodsCache: Partial<Record<UsagePeriodKey, UsagePeriodResponse>>;
+  usagePeriodsCacheAt: number;
   events: UsageEventsResponse | null;
   eventsQuery: string;
   eventsOffset: number;
@@ -140,8 +145,11 @@ const state: AppState = {
   dashboard: null,
   contextConversations: [],
   contextRecommendedId: null,
+  contextFocusedId: null,
+  explicitConversationId: initialUrlConversationId,
   pinnedConversationId: initialUrlConversationId,
   selectedConversationId: initialUrlConversationId,
+  contextManualSelection: false,
   contextAutoTrack: false,
   inConversationSurface: Boolean(initialUrlConversationId),
   overviewContextSnapshot: null,
@@ -154,6 +162,8 @@ const state: AppState = {
   usageAccountId: 'all',
   usageDim: 'tokens',
   usage: null,
+  usagePeriodsCache: {},
+  usagePeriodsCacheAt: 0,
   events: null,
   eventsQuery: '',
   eventsOffset: 0,
@@ -170,9 +180,12 @@ const state: AppState = {
 
 let toastSeq = 0;
 let searchTimer: number | undefined;
+let focusSyncTimer: number | undefined;
+let lastFocusSyncAt = 0;
 let rafId: number | null = null;
 let pendingPlan: RenderPlan = emptyRenderPlan();
 let viewLoadSeq = 0;
+let usageLoadSeq = 0;
 let contextPollInFlight = false;
 let shellController: AppShellController | null = null;
 
@@ -293,10 +306,77 @@ async function loadStatusAndRuntime() {
   }
 }
 
+const USAGE_PERIOD_CACHE_TTL_MS = 30_000;
+
+function cacheUsagePeriods(periods: Record<UsagePeriodKey, UsagePeriodResponse> | undefined) {
+  if (!periods || typeof periods !== 'object') return;
+  const next: Partial<Record<UsagePeriodKey, UsagePeriodResponse>> = {};
+  for (const key of ['today', '7d', '30d', 'all'] as const) {
+    if (periods[key]?.ok) {
+      next[key] = periods[key];
+    }
+  }
+  if (Object.keys(next).length > 0) {
+    state.usagePeriodsCache = next;
+    state.usagePeriodsCacheAt = Date.now();
+  }
+}
+
+function getCachedUsagePeriod(period: UsagePeriodKey): UsagePeriodResponse | null {
+  if (period === 'session') return null;
+  if (state.usageAccountId !== 'all') return null;
+  if (period === 'all' && state.usageAllConversationId !== 'all') return null;
+  if (Date.now() - state.usagePeriodsCacheAt > USAGE_PERIOD_CACHE_TTL_MS) return null;
+  return state.usagePeriodsCache[period] ?? null;
+}
+
 async function loadDashboard() {
   const res = await ipcCall<DashboardSummaryResponse>({ command: 'dashboard_summary' });
   if (res.ok) {
     state.dashboard = res;
+    if (res.usage?.periods) {
+      cacheUsagePeriods(res.usage.periods);
+    }
+  }
+}
+
+function resolveCurrentConversationId(): string | null {
+  return (
+    state.explicitConversationId ||
+    state.pinnedConversationId ||
+    state.contextFocusedId ||
+    state.contextRecommendedId ||
+    null
+  );
+}
+
+function syncActiveConversationFromList(listRes: ContextConversationsListResponse): void {
+  state.contextConversations = listRes.conversations ?? [];
+  state.contextRecommendedId = listRes.recommendedId ?? null;
+  const nextFocusedId =
+    typeof listRes.focusedId === 'string' && listRes.focusedId.trim()
+      ? listRes.focusedId.trim().toLowerCase()
+      : null;
+  state.contextFocusedId = nextFocusedId;
+
+  if (state.explicitConversationId) {
+    state.pinnedConversationId = state.explicitConversationId;
+    return;
+  }
+
+  const prevPinnedId = state.pinnedConversationId;
+  if (nextFocusedId) {
+    state.pinnedConversationId = nextFocusedId;
+    if (prevPinnedId && nextFocusedId !== prevPinnedId) {
+      const isGlobalAutoTrack = state.contextAutoTrack && !state.inConversationSurface;
+      if (!isGlobalAutoTrack) {
+        state.contextManualSelection = false;
+        state.selectedConversationId = nextFocusedId;
+        state.contextExpandedMemberId = null;
+      }
+    }
+  } else if (state.inConversationSurface && !state.pinnedConversationId && state.contextRecommendedId) {
+    state.pinnedConversationId = state.contextRecommendedId;
   }
 }
 
@@ -306,24 +386,21 @@ async function loadConversationsList() {
     limit: 30,
   }).catch(() => null);
   if (listRes?.ok) {
-    state.contextConversations = listRes.conversations ?? [];
-    state.contextRecommendedId = listRes.recommendedId ?? null;
-    if (state.inConversationSurface && !state.pinnedConversationId && state.contextRecommendedId) {
-      state.pinnedConversationId = state.contextRecommendedId;
-    }
+    syncActiveConversationFromList(listRes);
   }
 }
 
 async function loadOverviewContextData() {
   await loadConversationsList();
-  const targetId = state.pinnedConversationId || state.contextRecommendedId || undefined;
+  const targetId = resolveCurrentConversationId() || undefined;
   const detailRes = await ipcCall<ContextConversationDetailResponse>({
     command: 'context_conversation_detail',
+    includeMembers: false,
     ...(targetId ? { conversationId: targetId } : {}),
   }).catch(() => null);
   if (detailRes?.ok && detailRes.snapshot) {
     state.overviewContextSnapshot = detailRes.snapshot;
-    if (state.inConversationSurface && !state.pinnedConversationId) {
+    if (state.inConversationSurface && !state.explicitConversationId && !state.pinnedConversationId) {
       state.pinnedConversationId = detailRes.snapshot.conversationId;
     }
   }
@@ -332,9 +409,12 @@ async function loadOverviewContextData() {
 async function loadContextData() {
   await loadConversationsList();
   const shouldAutoTrack = state.contextAutoTrack && !state.inConversationSurface;
+  const currentConvId = resolveCurrentConversationId();
   const targetId = shouldAutoTrack
-    ? state.contextRecommendedId || state.selectedConversationId || state.pinnedConversationId || undefined
-    : state.selectedConversationId || state.pinnedConversationId || state.contextRecommendedId || undefined;
+    ? state.contextRecommendedId || state.selectedConversationId || currentConvId || undefined
+    : state.contextManualSelection && state.selectedConversationId
+      ? state.selectedConversationId
+      : currentConvId || state.selectedConversationId || undefined;
 
   const detailRes = await ipcCall<ContextConversationDetailResponse>({
     command: 'context_conversation_detail',
@@ -342,7 +422,7 @@ async function loadContextData() {
   }).catch(() => null);
   if (detailRes?.ok && detailRes.snapshot) {
     state.contextSnapshot = detailRes.snapshot;
-    if (shouldAutoTrack || !state.selectedConversationId) {
+    if (shouldAutoTrack || !state.contextManualSelection || !state.selectedConversationId) {
       state.selectedConversationId = detailRes.snapshot.conversationId;
     }
   }
@@ -402,7 +482,7 @@ function computeContextFingerprint(
 
 function resolveUsageQueryTarget(): { ipcPeriod: UsagePeriodKey; conversationId?: string } {
   if (state.usagePeriod === 'session') {
-    const convId = state.pinnedConversationId || state.contextRecommendedId || undefined;
+    const convId = resolveCurrentConversationId() || undefined;
     return { ipcPeriod: 'session', ...(convId ? { conversationId: convId } : {}) };
   }
   if (state.usagePeriod === 'all' && state.usageAllConversationId !== 'all') {
@@ -411,14 +491,46 @@ function resolveUsageQueryTarget(): { ipcPeriod: UsagePeriodKey; conversationId?
   return { ipcPeriod: state.usagePeriod };
 }
 
-async function loadUsage(force = false) {
+async function loadUsage(force = false, options?: { skipConversationListRefresh?: boolean }) {
+  const seq = ++usageLoadSeq;
+  const requestedPeriod = state.usagePeriod;
+  const prevUsageConvId = state.usage?.conversationId ?? null;
+
+  if (!force) {
+    const cachedPeriod = getCachedUsagePeriod(requestedPeriod);
+    if (cachedPeriod) {
+      state.usage = cachedPeriod;
+      if (cachedPeriod.snapshotId && cachedPeriod.snapshotId !== state.activeSnapshotId) {
+        await releaseUsageSnapshot();
+        state.activeSnapshotId = cachedPeriod.snapshotId;
+      }
+      if (requestedPeriod === 'all' && state.contextConversations.length === 0) {
+        await loadConversationsList();
+      }
+      if (seq !== usageLoadSeq) return;
+      scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
+      await loadUsageEvents(false, seq);
+      return;
+    }
+  }
+
   if (
-    (state.usagePeriod === 'session' && !state.pinnedConversationId && !state.contextRecommendedId) ||
-    (state.usagePeriod === 'all' && state.contextConversations.length === 0)
+    !options?.skipConversationListRefresh &&
+    ((requestedPeriod === 'session' && !state.explicitConversationId) ||
+      (requestedPeriod === 'all' && (force || state.contextConversations.length === 0)))
   ) {
     await loadConversationsList();
+    if (seq !== usageLoadSeq) return;
   }
   const target = resolveUsageQueryTarget();
+  if (
+    requestedPeriod === 'session' &&
+    target.conversationId &&
+    prevUsageConvId &&
+    target.conversationId !== prevUsageConvId
+  ) {
+    state.eventsOffset = 0;
+  }
   const res = await ipcCall<UsagePeriodResponse>({
     command: 'usage_summary',
     period: target.ipcPeriod,
@@ -426,12 +538,18 @@ async function loadUsage(force = false) {
     ...(target.conversationId ? { conversationId: target.conversationId } : {}),
     force,
   });
+  if (seq !== usageLoadSeq) return;
   if (res.ok) {
     state.usage = res;
+    if (res.periods && state.usageAccountId === 'all') {
+      cacheUsagePeriods(res.periods);
+    }
     if (
-      state.usagePeriod === 'session' &&
+      requestedPeriod === 'session' &&
       res.conversationId &&
+      !state.explicitConversationId &&
       !state.pinnedConversationId &&
+      !state.contextFocusedId &&
       state.inConversationSurface
     ) {
       state.pinnedConversationId = res.conversationId;
@@ -440,11 +558,13 @@ async function loadUsage(force = false) {
       await releaseUsageSnapshot();
       state.activeSnapshotId = res.snapshotId;
     }
+    // Paint summary + charts right away before request-log rows arrive.
+    scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
   }
-  await loadUsageEvents(false);
+  await loadUsageEvents(false, seq);
 }
 
-async function loadUsageEvents(force = false) {
+async function loadUsageEvents(force = false, expectedSeq?: number) {
   const target = resolveUsageQueryTarget();
   const res = await ipcCall<UsageEventsResponse>({
     command: 'usage_events',
@@ -458,6 +578,7 @@ async function loadUsageEvents(force = false) {
     pinSnapshot: Boolean(state.activeSnapshotId),
     force,
   });
+  if (expectedSeq !== undefined && expectedSeq !== usageLoadSeq) return;
   if (res.ok) {
     state.events = res;
     if (res.snapshot_id) state.activeSnapshotId = res.snapshot_id;
@@ -485,26 +606,51 @@ async function loadAboutPing() {
   }
 }
 
+function hasCachedViewData(view: ViewId): boolean {
+  if (view === 'overview') return Boolean(state.dashboard);
+  if (view === 'context') return Boolean(state.contextSnapshot);
+  if (view === 'usage') return Boolean(state.usage || getCachedUsagePeriod(state.usagePeriod));
+  if (view === 'storage') return Boolean(state.storageScan);
+  return true;
+}
+
 async function loadViewPayload(view: ViewId, force: boolean): Promise<void> {
   if (view === 'overview') {
     await Promise.all([loadDashboard(), loadOverviewContextData()]);
   } else if (view === 'context') {
     await loadContextData();
   } else if (view === 'usage') {
-    await Promise.all([loadUsage(force), loadPricingStatus()]);
+    const ops: Promise<unknown>[] = [loadUsage(force)];
+    if (force || !state.pricingStatus) {
+      ops.push(loadPricingStatus());
+    }
+    await Promise.all(ops);
   } else if (view === 'storage') {
-    await loadStorageScan();
+    if (force || !state.storageScan || state.storageScan.retentionDays !== state.storageRetentionDays) {
+      await loadStorageScan();
+    }
   } else if (view === 'about') {
     await loadAboutPing();
   }
 }
 
-async function refreshCurrentView(force = false, seq = ++viewLoadSeq) {
+async function refreshCurrentView(
+  force = false,
+  seq = ++viewLoadSeq,
+  options?: { skipInitialRender?: boolean }
+) {
   const targetView = state.activeView;
-  state.loading = true;
-  scheduleRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: false });
+  const needsLoadingState = force || !hasCachedViewData(targetView);
+  state.loading = needsLoadingState;
+  if (!options?.skipInitialRender) {
+    scheduleRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: false });
+  }
   try {
-    await Promise.all([loadStatusAndRuntime(), loadViewPayload(targetView, force)]);
+    const ops: Promise<unknown>[] = [loadViewPayload(targetView, force)];
+    if (force || !state.runtimeInfo || !state.status || state.serviceError) {
+      ops.push(loadStatusAndRuntime());
+    }
+    await Promise.all(ops);
   } finally {
     if (seq === viewLoadSeq) {
       state.loading = false;
@@ -518,9 +664,15 @@ async function navigateTo(requestedView: ViewId | string) {
   if (state.activeView === view) return;
   const seq = ++viewLoadSeq;
   state.activeView = view;
-  state.loading = true;
+  if (view === 'usage') {
+    const cachedPeriod = getCachedUsagePeriod(state.usagePeriod);
+    if (cachedPeriod) {
+      state.usage = cachedPeriod;
+    }
+  }
+  state.loading = !hasCachedViewData(view);
   flushRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: true });
-  await refreshCurrentView(false, seq);
+  await refreshCurrentView(false, seq, { skipInitialRender: true });
 }
 
 async function pollStatusSync() {
@@ -539,16 +691,42 @@ async function pollStatusSync() {
 }
 
 async function pollContextSync() {
-  if (contextPollInFlight) return;
-  if (state.activeView !== 'context' && state.activeView !== 'overview') return;
+  if (contextPollInFlight || state.busyAction !== null) return;
+  const isUsageSession = state.activeView === 'usage' && state.usagePeriod === 'session';
+  if (state.activeView !== 'context' && state.activeView !== 'overview' && !isUsageSession) return;
   contextPollInFlight = true;
-  const isOverview = state.activeView === 'overview';
-  const prevFp = computeContextFingerprint(
-    state.contextConversations,
-    state.contextRecommendedId,
-    isOverview ? state.overviewContextSnapshot : state.contextSnapshot
-  );
   try {
+    if (isUsageSession) {
+      if (state.explicitConversationId) return;
+      const prevPinned = state.pinnedConversationId;
+      const prevUsageConv = state.usage?.conversationId ?? null;
+      await loadConversationsList();
+      const nextTarget = resolveCurrentConversationId();
+      if (
+        state.activeView === 'usage' &&
+        state.usagePeriod === 'session' &&
+        nextTarget &&
+        (nextTarget !== prevPinned || nextTarget !== prevUsageConv)
+      ) {
+        state.eventsOffset = 0;
+        await loadUsage(false, { skipConversationListRefresh: true });
+        if (state.activeView === 'usage' && state.usagePeriod === 'session') {
+          scheduleRender({
+            sidebar: false,
+            serviceAlert: false,
+            main: true,
+            resetScroll: false,
+          });
+        }
+      }
+      return;
+    }
+    const isOverview = state.activeView === 'overview';
+    const prevFp = computeContextFingerprint(
+      state.contextConversations,
+      state.contextRecommendedId,
+      isOverview ? state.overviewContextSnapshot : state.contextSnapshot
+    );
     if (isOverview) {
       await loadOverviewContextData();
     } else {
@@ -642,6 +820,9 @@ async function handleAction(action: string) {
   if (action === 'context-jump-active') {
     state.contextAutoTrack = false;
     state.selectedConversationId = state.contextRecommendedId;
+    state.contextManualSelection = Boolean(
+      state.contextRecommendedId && state.contextRecommendedId !== state.pinnedConversationId
+    );
     state.contextExpandedMemberId = null;
     state.busyAction = 'context';
     scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
@@ -772,6 +953,11 @@ function attachEvents() {
       if (p !== state.usagePeriod) {
         state.usagePeriod = p;
         state.eventsOffset = 0;
+        const cachedPeriod = getCachedUsagePeriod(p);
+        if (cachedPeriod) {
+          state.usage = cachedPeriod;
+        }
+        flushRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
         void loadUsage(false).then(() => {
           scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
         });
@@ -825,6 +1011,7 @@ function attachEvents() {
       const nextId = target.value?.trim() || null;
       state.contextAutoTrack = false;
       state.selectedConversationId = nextId;
+      state.contextManualSelection = Boolean(nextId && nextId !== state.pinnedConversationId);
       state.contextExpandedMemberId = null;
       state.busyAction = 'context';
       scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
@@ -917,8 +1104,10 @@ async function bootstrap() {
               ? args.conversationId.trim().toLowerCase()
               : null;
           if (requestedConvId) {
+            state.explicitConversationId = requestedConvId;
             state.pinnedConversationId = requestedConvId;
             state.selectedConversationId = requestedConvId;
+            state.contextManualSelection = false;
             state.inConversationSurface = true;
             state.contextAutoTrack = false;
             state.contextExpandedMemberId = null;
@@ -948,12 +1137,24 @@ async function bootstrap() {
             typeof sc.initialConversationId === 'string' && sc.initialConversationId.trim()
               ? sc.initialConversationId.trim().toLowerCase()
               : null;
+          const activeLoadedConvId =
+            state.activeView === 'overview'
+              ? state.overviewContextSnapshot?.conversationId ?? null
+              : state.activeView === 'context'
+                ? state.contextSnapshot?.conversationId ?? null
+                : state.activeView === 'usage' && state.usagePeriod === 'session'
+                  ? state.usage?.conversationId ?? null
+                  : null;
           const convChanged = Boolean(
-            initialConvId && initialConvId !== state.pinnedConversationId
+            initialConvId &&
+              (initialConvId !== state.explicitConversationId ||
+                (activeLoadedConvId !== null && initialConvId !== activeLoadedConvId))
           );
           if (initialConvId) {
+            state.explicitConversationId = initialConvId;
             state.pinnedConversationId = initialConvId;
             state.selectedConversationId = initialConvId;
+            state.contextManualSelection = false;
             state.inConversationSurface = true;
             state.contextAutoTrack = false;
             state.contextExpandedMemberId = null;
@@ -995,12 +1196,41 @@ async function bootstrap() {
             scheduleRender({ sidebar: true, serviceAlert: true, main: true, resetScroll: false });
           }
         },
-        onHostContextChanged: () => {
+        onHostContextChanged: (info) => {
           if (state.theme === 'system') {
             applyTheme('system');
           }
+          if (info.hostConversationId && info.hostConversationId !== state.explicitConversationId) {
+            state.explicitConversationId = info.hostConversationId;
+            state.pinnedConversationId = info.hostConversationId;
+            state.selectedConversationId = info.hostConversationId;
+            state.contextManualSelection = false;
+            state.inConversationSurface = true;
+            state.contextAutoTrack = false;
+            state.contextExpandedMemberId = null;
+            const reloadOps: Promise<unknown>[] = [];
+            if (state.activeView === 'overview') {
+              reloadOps.push(loadOverviewContextData());
+            } else if (state.activeView === 'context') {
+              reloadOps.push(loadContextData());
+            } else if (state.activeView === 'usage' && state.usagePeriod === 'session') {
+              state.eventsOffset = 0;
+              reloadOps.push(loadUsage(false, { skipConversationListRefresh: true }));
+            }
+            if (reloadOps.length > 0) {
+              void Promise.all(reloadOps).then(() => {
+                scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
+              });
+            }
+          }
         },
       });
+      if (hostInfo?.hostConversationId && !state.explicitConversationId) {
+        state.explicitConversationId = hostInfo.hostConversationId;
+        state.pinnedConversationId = hostInfo.hostConversationId;
+        state.selectedConversationId = hostInfo.hostConversationId;
+        state.contextManualSelection = false;
+      }
       if (hostInfo?.inConversationSurface) {
         state.inConversationSurface = true;
         state.contextAutoTrack = false;
@@ -1024,11 +1254,36 @@ async function bootstrap() {
   }
 
   // Periodic light status & active context sync (no DOM write unless fingerprint changed)
+  let statusPollTick = 0;
   window.setInterval(() => {
     if (document.hidden) return;
-    void pollStatusSync();
+    statusPollTick++;
+    if (state.serviceError || statusPollTick % 4 === 0) {
+      void pollStatusSync();
+    }
     void pollContextSync();
-  }, 5000);
+  }, 8000);
+
+  const scheduleFocusSync = (delayMs: number, minGapMs = 0) => {
+    if (document.hidden) return;
+    const now = Date.now();
+    if (minGapMs > 0 && now - lastFocusSyncAt < minGapMs) return;
+    window.clearTimeout(focusSyncTimer);
+    focusSyncTimer = window.setTimeout(() => {
+      if (!document.hidden) {
+        lastFocusSyncAt = Date.now();
+        void pollContextSync();
+      }
+    }, delayMs);
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      scheduleFocusSync(300, 0);
+    }
+  });
+  window.addEventListener('focus', () => {
+    scheduleFocusSync(150, 2500);
+  });
 }
 
 void bootstrap();

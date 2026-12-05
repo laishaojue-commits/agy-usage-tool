@@ -384,6 +384,7 @@ export interface ConversationContextSummaryItem {
   isRunning: boolean;
   isWaiting: boolean;
   lastActiveAt: number;
+  lastUserViewAt?: number;
   stepCount: number;
   childCount: number;
   runningChildCount: number;
@@ -411,6 +412,7 @@ export interface ContextConversationsListResponse {
   ok: boolean;
   conversations: ConversationContextSummaryItem[];
   recommendedId: string | null;
+  focusedId?: string | null;
   error?: string;
 }
 

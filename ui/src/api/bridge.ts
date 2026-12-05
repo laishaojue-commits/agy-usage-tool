@@ -11,6 +11,7 @@ export interface McpHostThemeInfo {
   locale?: string;
   inline?: boolean;
   inConversationSurface?: boolean;
+  hostConversationId?: string;
 }
 
 export interface McpAppBridgeHandlers {
@@ -19,7 +20,7 @@ export interface McpAppBridgeHandlers {
   onHostContextChanged?: (info: McpHostThemeInfo) => void;
 }
 
-const MAX_MCP_TOOLS_IN_FLIGHT = 3;
+const MAX_MCP_TOOLS_IN_FLIGHT = 6;
 
 let mcpApp: App | null = null;
 let mcpConnectPromise: Promise<McpHostThemeInfo | null> | null = null;
@@ -63,6 +64,29 @@ async function runWithMcpConcurrencyLimit<R>(task: () => Promise<R>): Promise<R>
   }
 }
 
+const SAFE_HOST_CONV_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+
+function extractHostConversationId(ctx: Partial<McpUiHostContext>): string | undefined {
+  const raw = ctx as Record<string, unknown>;
+  const agyCtx = raw['com.google.antigravity/context'];
+  const agyUi = raw['com.google.antigravity/ui'];
+  const candidates = [
+    raw.conversationId,
+    raw['com.google.antigravity/conversationId'],
+    agyCtx && typeof agyCtx === 'object' ? (agyCtx as Record<string, unknown>).conversationId : undefined,
+    agyUi && typeof agyUi === 'object' ? (agyUi as Record<string, unknown>).conversationId : undefined,
+  ];
+  for (const cand of candidates) {
+    if (typeof cand === 'string') {
+      const trimmed = cand.trim();
+      if (trimmed && SAFE_HOST_CONV_ID_RE.test(trimmed)) {
+        return trimmed.toLowerCase();
+      }
+    }
+  }
+  return undefined;
+}
+
 function syncHostContext(ctx: Partial<McpUiHostContext> | undefined, applyThemeAttr: boolean): McpHostThemeInfo {
   const info: McpHostThemeInfo = {};
   if (!ctx) return info;
@@ -78,6 +102,10 @@ function syncHostContext(ctx: Partial<McpUiHostContext> | undefined, applyThemeA
   }
   if (typeof ctx.locale === 'string' && ctx.locale.trim()) {
     info.locale = ctx.locale.trim();
+  }
+  const hostConvId = extractHostConversationId(ctx);
+  if (hostConvId) {
+    info.hostConversationId = hostConvId;
   }
   const container = ctx.containerDimensions as { maxHeight?: number } | undefined;
   if (typeof document !== 'undefined') {

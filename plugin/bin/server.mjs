@@ -242,9 +242,12 @@ async function ensureContext() {
       return payload;
     }
 
-    async function syncActiveOfficialModelsToUsageManager() {
+    let officialModelsSynced = false;
+    async function syncActiveOfficialModelsToUsageManager(force = false) {
+      if (officialModelsSynced && !force) return;
       try {
         await buildPricingCatalogPayload();
+        officialModelsSynced = true;
       } catch {}
     }
 
@@ -428,9 +431,12 @@ async function ensureContext() {
           typeof parsed.conversationId === 'string' && parsed.conversationId.trim()
             ? parsed.conversationId.trim()
             : undefined;
+        const includeMembers = parsed.includeMembers !== false;
         return {
           ok: true,
-          snapshot: await contextService.getConversationContextSnapshot(conversationId),
+          snapshot: await contextService.getConversationContextSnapshot(conversationId, {
+            includeMembers,
+          }),
         };
       }
 
@@ -496,7 +502,8 @@ async function ensureContext() {
               Number(parsed.limit),
               Boolean(parsed.force),
               targetAccountId,
-              scopeLabel
+              scopeLabel,
+              typeof parsed.snapshotId === 'string' ? parsed.snapshotId : undefined
             )),
           };
         }
@@ -707,6 +714,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   };
 });
 
+function extractMetaConversationId(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+  const candidates = [
+    meta.conversationId,
+    meta['com.google.antigravity/conversationId'],
+    meta['com.google.antigravity/context']?.conversationId,
+    meta['com.google.antigravity/ui']?.conversationId,
+  ];
+  for (const cand of candidates) {
+    if (typeof cand === 'string') {
+      const trimmed = cand.trim();
+      if (trimmed && SAFE_CONVERSATION_ID_RE.test(trimmed)) {
+        return trimmed.toLowerCase();
+      }
+    }
+  }
+  return undefined;
+}
+
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const toolName = request.params?.name;
   const args = request.params?.arguments && typeof request.params.arguments === 'object'
@@ -719,11 +745,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (toolName === 'open_agy_usage_tool') {
     const requestedView = typeof args.view === 'string' ? args.view : 'overview';
     const initialView = VALID_VIEWS.has(requestedView) ? requestedView : 'overview';
-    const initialConversationId = args.conversationId;
-    if (initialConversationId !== undefined &&
-        (typeof initialConversationId !== 'string' || !SAFE_CONVERSATION_ID_RE.test(initialConversationId))) {
+    if (args.conversationId !== undefined &&
+        (typeof args.conversationId !== 'string' || !SAFE_CONVERSATION_ID_RE.test(args.conversationId))) {
       throw new McpError(ErrorCode.InvalidParams, 'Invalid conversation ID');
     }
+    const initialConversationId =
+      typeof args.conversationId === 'string'
+        ? args.conversationId
+        : extractMetaConversationId(request.params?._meta);
     const [runtimeInfo, uiPrefs] = await Promise.all([
       ctx.getRuntimeInfoSnapshot(),
       ctx.readUiPrefs(),

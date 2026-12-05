@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, utimes } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1117,4 +1117,197 @@ test('Orchestrator folds multi-row executor_metadata, tracks exit_plan_mode, and
   });
   assert.ok(unknownSlotCard.includes('未知模型'));
   assert.equal(unknownSlotCard.includes('—'), false);
+});
+
+test('Focused conversation tracking prioritizes last_user_view_time over background running Swarm across annotations, raw_summary, and MCP session usage', { timeout: 30000 }, async (t) => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'agy-ctx-focus-'));
+  const dataDir = join(tempRoot, 'plugin-data');
+  const geminiDir = join(tempRoot, 'gemini');
+  const stateDir = join(tempRoot, 'state');
+  const agyDir = join(geminiDir, 'antigravity');
+  const convDir = join(agyDir, 'conversations');
+  const annDir = join(agyDir, 'annotations');
+  await mkdir(convDir, { recursive: true });
+  await mkdir(annDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  t.after(async () => {
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const ids = buildSyntheticAntigravityFixture(geminiDir);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Add raw_summary + source columns and an archived + CLI row to test all focus heuristics.
+  const archivedId = '77777777-7777-4777-8777-777777777777';
+  const cliId = '88888888-8888-4888-8888-888888888888';
+  createConvDb(join(convDir, `${archivedId}.db`), {
+    id: archivedId,
+    steps: [{ idx: 0, stepType: 15, status: 3, metadata: encodeStepMeta({ sec: nowSec - 500, usage: { rawIn: 500, cachedRead: 1000, out: 100 } }) }],
+  });
+  createConvDb(join(convDir, `${cliId}.db`), {
+    id: cliId,
+    steps: [{ idx: 0, stepType: 15, status: 3, metadata: encodeStepMeta({ sec: nowSec - 2, usage: { rawIn: 500, cachedRead: 1000, out: 100 } }) }],
+  });
+
+  const encodeRawSummary = ({ viewSec, nanos = 0, archived = false }) => {
+    const annParts = [];
+    if (archived) annParts.push(W.encodeVarintField(4, 1));
+    if (viewSec > 0) {
+      const tsParts = [W.encodeVarintField(1, viewSec)];
+      if (nanos > 0) tsParts.push(W.encodeVarintField(2, nanos));
+      annParts.push(W.encodeLengthDelimited(7, Buffer.concat(tsParts)));
+    }
+    return W.encodeLengthDelimited(15, Buffer.concat(annParts));
+  };
+
+  const sdb = new DatabaseSync(join(agyDir, 'conversation_summaries.db'));
+  try {
+    sdb.exec("ALTER TABLE conversation_summaries ADD COLUMN source TEXT NOT NULL DEFAULT ''");
+    sdb.exec('ALTER TABLE conversation_summaries ADD COLUMN raw_summary BLOB');
+
+    // Background running Swarm was viewed 10 minutes ago; older completed conversation was viewed 5 seconds ago.
+    sdb.prepare('UPDATE conversation_summaries SET raw_summary = ? WHERE conversation_id = ?')
+      .run(encodeRawSummary({ viewSec: nowSec - 600 }), ids.mainSwarmId);
+    sdb.prepare('UPDATE conversation_summaries SET raw_summary = ?, last_modified_time = ?, last_user_input_time = ? WHERE conversation_id = ?')
+      .run(
+        encodeRawSummary({ viewSec: nowSec - 5, nanos: 250_000_000 }),
+        new Date((nowSec - 86_400) * 1000).toISOString(),
+        new Date((nowSec - 86_400) * 1000).toISOString(),
+        ids.mainCompletedId
+      );
+
+    const insSum = sdb.prepare(`
+      INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, source, agent_name, parent_conversation_id,
+        nesting_depth, not_fully_idle, killed, last_user_input_time, app_data_dir, raw_summary
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insSum.run(
+      archivedId,
+      'Archived Newer View',
+      '',
+      1,
+      new Date((nowSec - 500) * 1000).toISOString(),
+      '',
+      'CASCADE_RUN_STATUS_IDLE',
+      '',
+      '',
+      '',
+      0,
+      0,
+      0,
+      new Date((nowSec - 500) * 1000).toISOString(),
+      'antigravity',
+      encodeRawSummary({ viewSec: nowSec - 1, archived: true })
+    );
+    insSum.run(
+      cliId,
+      'Headless CLI Task',
+      '',
+      1,
+      new Date((nowSec - 2) * 1000).toISOString(),
+      '',
+      'CASCADE_RUN_STATUS_IDLE',
+      'CORTEX_TRAJECTORY_SOURCE_CLI',
+      '',
+      '',
+      0,
+      0,
+      0,
+      new Date((nowSec - 2) * 1000).toISOString(),
+      'antigravity',
+      null
+    );
+  } finally {
+    sdb.close();
+  }
+
+  // Case A: raw_summary alone (without annotations/*.pbtxt) resolves focusedId to the viewed older conversation,
+  // while keeping recommendedId on the background running Swarm and ignoring archived + CLI sessions.
+  const service = new ConversationContextService({ geminiDir, stateDir });
+  const listFromDb = await service.listRecentConversations();
+  assert.equal(listFromDb.recommendedId, ids.mainSwarmId);
+  assert.equal(listFromDb.focusedId, ids.mainCompletedId);
+
+  const defaultSnap = await service.getConversationContextSnapshot();
+  assert.equal(defaultSnap.conversationId, ids.mainCompletedId);
+  assert.equal(defaultSnap.title, 'Completed Audit Session');
+
+  // Case B: annotations/*.pbtxt with quoted spoof tokens does not corrupt parsing, and child view maps to root.
+  await writeFile(
+    join(annDir, `${ids.mainCompletedId}.pbtxt`),
+    `title:"Debug archived:true last_user_view_time:{seconds:9999999999}"  last_user_view_time:{seconds:${nowSec - 4}  nanos:100000000}\n`,
+    'utf8'
+  );
+  const listWithSpoofTitle = await service.listRecentConversations();
+  assert.equal(listWithSpoofTitle.focusedId, ids.mainCompletedId);
+
+  // Viewing a Swarm worker maps back to its owning top-level root conversation (mainSwarmId).
+  await writeFile(
+    join(annDir, `${ids.workerRunningId}.pbtxt`),
+    `last_user_view_time:{seconds:${nowSec - 2}  nanos:500000000}\n`,
+    'utf8'
+  );
+  const listAfterChildView = await service.listRecentConversations();
+  assert.equal(listAfterChildView.focusedId, ids.mainSwarmId);
+
+  // Switching back to the completed conversation via annotations/*.pbtxt immediately switches focusedId & MCP session usage.
+  await writeFile(
+    join(annDir, `${ids.mainCompletedId}.pbtxt`),
+    `title:"Completed Audit Session"  last_user_view_time:{seconds:${nowSec - 1}  nanos:900000000}\n`,
+    'utf8'
+  );
+  const client = createStdioMcpClient(
+    mcpServerEntry,
+    [
+      '--data-dir', dataDir,
+      '--gemini-dir', geminiDir,
+      '--app', join(tempRoot, 'missing-app'),
+      '--profile', join(tempRoot, 'missing-profile'),
+    ],
+    {
+      GRAVITYBOX_HOME_DIR: tempRoot,
+      GRAVITYBOX_APP_SUPPORT_DIR: tempRoot,
+    }
+  );
+  t.after(async () => {
+    await client.close();
+  });
+
+  await client.request('initialize', {
+    protocolVersion: '2025-11-21',
+    capabilities: {},
+    clientInfo: { name: 'ctx-focus-test', version: '1.0.0' },
+  });
+  client.notify('notifications/initialized', {});
+
+  const mcpList = await client.request('tools/call', {
+    name: 'agy_usage_tool_ipc',
+    arguments: { payload: { command: 'context_conversations_list' } },
+  });
+  assert.equal(mcpList.structuredContent.ok, true);
+  assert.equal(mcpList.structuredContent.recommendedId, ids.mainSwarmId);
+  assert.equal(mcpList.structuredContent.focusedId, ids.mainCompletedId);
+
+  const mcpSessionUsage = await client.request('tools/call', {
+    name: 'agy_usage_tool_ipc',
+    arguments: { payload: { command: 'usage_summary', period: 'session' } },
+  });
+  assert.equal(mcpSessionUsage.structuredContent.ok, true);
+  assert.equal(mcpSessionUsage.structuredContent.conversationId, ids.mainCompletedId);
+  assert.ok(mcpSessionUsage.structuredContent.summary.scanScopeDescription.includes('Completed Audit Session'));
+  assert.equal(mcpSessionUsage.structuredContent.summary.totalTokens, 12_500);
+
+  // Host _meta conversationId hint is also respected when arguments omit conversationId.
+  const openWithMeta = await client.request('tools/call', {
+    name: 'open_agy_usage_tool',
+    arguments: {},
+    _meta: { 'com.google.antigravity/conversationId': ids.mainCompletedId },
+  });
+  assert.equal(openWithMeta.structuredContent.initialConversationId, ids.mainCompletedId);
+
+  const exitRes = await client.close();
+  assert.equal(exitRes.code, 0);
 });
