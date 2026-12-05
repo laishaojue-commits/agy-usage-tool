@@ -579,6 +579,29 @@ const server = new Server(
   }
 );
 
+let warmupTimer = null;
+let warmupStarted = false;
+function triggerBackgroundWarmup() {
+  if (warmupStarted) return;
+  warmupStarted = true;
+  if (warmupTimer) {
+    clearTimeout(warmupTimer);
+    warmupTimer = null;
+  }
+  void ensureContext()
+    .then((ctx) => ctx.usageManager.getUsageSummary(false))
+    .catch(() => {});
+}
+
+server.oninitialized = () => {
+  if (warmupStarted || warmupTimer) return;
+  warmupTimer = setTimeout(() => {
+    warmupTimer = null;
+    triggerBackgroundWarmup();
+  }, 1500);
+  warmupTimer.unref?.();
+};
+
 server.setRequestHandler(ListResourcesRequestSchema, async () => {
   return {
     resources: [
@@ -750,6 +773,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       ctx.getRuntimeInfoSnapshot(),
       ctx.readUiPrefs(),
     ]);
+    triggerBackgroundWarmup();
     const summaryText = `agy-usage-tool opened (view: ${initialView}${initialConversationId ? `, conversationId: ${initialConversationId}` : ''}, mode: mcp-app, pureLocalReadOnly: true, readOnlyMode: ${readOnlyMode}, locale: zh-Hans).`;
     return {
       content: [{ type: 'text', text: summaryText }],
@@ -784,6 +808,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 const shutdown = async () => {
+  if (warmupTimer) {
+    clearTimeout(warmupTimer);
+    warmupTimer = null;
+  }
   try {
     const ctx = await runtimeCtxPromise?.catch(() => null);
     ctx?.usageManager?.cancelRead?.();

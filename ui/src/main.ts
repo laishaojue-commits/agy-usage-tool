@@ -545,7 +545,18 @@ async function loadAboutPing() {
 
 async function loadViewPayload(view: ViewId, force: boolean): Promise<void> {
   if (view === 'overview') {
-    await Promise.all([loadDashboard(), loadOverviewContextData()]);
+    await Promise.all([
+      loadDashboard().then(() => {
+        if (state.activeView === 'overview') {
+          scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
+        }
+      }),
+      loadOverviewContextData().then(() => {
+        if (state.activeView === 'overview') {
+          scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
+        }
+      }),
+    ]);
   } else if (view === 'context') {
     await loadContextData();
   } else if (view === 'usage') {
