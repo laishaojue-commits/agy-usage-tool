@@ -1,6 +1,6 @@
 {
   "name": "agy-usage-tool",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "agy-usage-tool MCP App Server for Antigravity",

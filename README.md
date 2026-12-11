@@ -3,13 +3,13 @@
   <h1>agy-usage-tool</h1>
   <p><strong>Antigravity 本地用量分析、双阶段上下文水位与存储体检 MCP App</strong></p>
   <p>纯本地读取 SQLite 对话账本 —— 今天消耗多少 Token、当前上下文剩余几何、Orchestrator 规划/执行与 Swarm 子智能体各自跑到哪一步，一目了然。</p>
-  <p><img src="./assets/readme-badges.svg" width="440" alt="v0.1.1 · 纯本地只读 · Node.js 22.15+ · MIT License" /></p>
+  <p><img src="./assets/readme-badges.svg" width="440" alt="v0.1.2 · 纯本地只读 · Node.js 22.15+ · MIT License" /></p>
   <p>
     <a href="#界面一览">界面一览</a> ·
     <a href="#多视图详解">多视图详解</a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="#v011-更新说明">v0.1.1 更新</a> ·
+    <a href="#v012-更新说明">v0.1.2 更新</a> ·
     <a href="https://github.com/laishaojue-commits/agy-usage-tool/releases">Releases</a>
   </p>
 </div>
@@ -117,7 +117,7 @@
 
 ### 方式一：下载 Release 压缩包
 
-1. 前往 [Releases](https://github.com/laishaojue-commits/agy-usage-tool/releases) 下载 **`agy-usage-tool-v0.1.1.zip`**。
+1. 前往 [Releases](https://github.com/laishaojue-commits/agy-usage-tool/releases) 下载 **`agy-usage-tool-v0.1.2.zip`**。
 2. 解压至当前系统的 Antigravity 插件目录，确认打开该目录第一层即可看到 **`plugin.json`**：
 
    | 操作系统 | 插件目标目录 |
@@ -154,14 +154,11 @@ npm run plugin:install
 
 ---
 
-## v0.1.1 更新说明
+## v0.1.2 更新说明
 
-- **高密度精密 UI 与浅/深双主题重塑**：在 `v0.1.0` 完成 `agy-usage-tool` 更名与 Orchestrator 双阶段识别基础上，全面重构 Studio Zinc（浅色）与 Obsidian（深色）视觉体系，引入高对比度黑白主按钮、细分割线三联 KPI 条、窄侧栏吸顶导航、等宽数据对齐与 `4px` 细精度进度轨，并移除总览/存储/侧栏多余只读横幅与占位状态条。
-- **总览 / 上下文状态解耦与「本对话」用量追踪**：
-  - 修复在「上下文」切换历史会话时联动覆盖「总览」上下文卡片的问题；对话窗场景下上下文自动固定在当前对话；
-  - 「用量」页新增**本对话**周期维度（聚合主对话及关联 Swarm 子智能体家族 Token、费用、趋势图与流水），同时将历史**对话范围**筛选器收敛进**全部**标签页独立运作。
-- **Windows 运行期安装加固与文档焕新**：为 `npm run plugin:install` 补充 Windows `EBUSY`/`EPERM` 原地安全热更新回退，并补充 7 张 2x Retina 浅深色与窄侧栏高清截图展示。
-- **v0.1.0 基础能力延续**：升序折叠 `executor_metadata`、跟踪 `exit_plan_mode` / `enter_plan_mode` 状态转换与 `modelEnum` 自学习映射，保留纯简体中文轻量化包体与 L0 纯本地只读门禁。
+- **精准跟随当前正在查看的对话（修复侧栏串台）**：综合 `conversation_summaries.db`、`annotations/*.pbtxt` 最近查看时间与宿主上下文线索识别当前聚焦会话（`focusedId`），在右侧辅助侧栏浏览历史对话时，「总览」上下文卡片与「用量 → 本对话」精准跟随正在查看的会话，不再被后台运行中的 Swarm 或其他会话抢占，切换历史对话时自动跟随刷新。
+- **冷启动纯内存预热与「总览」渐进渲染**：MCP Server 初始化完成（`oninitialized`）1.5 秒后在后台静默预热纯内存用量缓存（零新增磁盘写入，继续严守 L0 纯本地只读门禁），同时「总览」页改为渐进渲染，当前对话上下文与全局用量/费用谁先返回即刻渲染，明显缩短重启 Antigravity 后首次打开面板的空白/占位等待时间。
+- **v0.1.1 / v0.1.0 基础能力延续**：延续 Studio Zinc / Obsidian 高密度双主题 UI、Orchestrator 规划/执行双阶段独立水位、Swarm 成员明细与整场汇总、「本对话」聚合与 Windows 运行期 `EBUSY` 原地安全热更新。
 
 ---
 
@@ -179,7 +176,7 @@ npm run plugin:zip -- --rebuild
 npm run check:privacy -- --include-build
 ```
 
-打包产物与校验摘要输出在 `artifacts/`（含 `agy-usage-tool-v0.1.1.zip` 与 `SHA256SUMS.txt`），同时强制校验 34 个后端模块 AST 白名单与零隐私/本地路径泄露规则。
+打包产物与校验摘要输出在 `artifacts/`（含 `agy-usage-tool-v0.1.2.zip` 与 `SHA256SUMS.txt`），同时强制校验 34 个后端模块 AST 白名单与零隐私/本地路径泄露规则。
 
 </details>
 

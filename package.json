@@ -1,6 +1,6 @@
 {
   "name": "agy-usage-tool",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Pure local, read-only Antigravity MCP App plugin for token/cost usage analytics, conversation context & Swarm monitoring, and storage inspection",

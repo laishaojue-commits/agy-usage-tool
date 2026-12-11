@@ -760,7 +760,7 @@ async function handleAction(action: string) {
 
   if (action === 'copy-diagnostics') {
     const diag = {
-      appVersion: state.runtimeInfo?.appVersion || '0.1.1',
+      appVersion: state.runtimeInfo?.appVersion || '0.1.2',
       mode: uiCapabilities.mode,
       platform: state.status?.platform || state.runtimeInfo?.platform || 'unknown',
       readOnlyMode: state.status?.readOnlyMode ?? state.runtimeInfo?.readOnlyMode ?? true,
