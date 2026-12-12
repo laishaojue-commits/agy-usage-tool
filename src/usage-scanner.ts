@@ -171,8 +171,8 @@ export async function discoverDatabaseFiles(
               const st = await lstat(fullPath);
               if (!st.isFile() || st.isSymbolicLink()) return;
               const wal = fileSet.has(file + '-wal') ? await lstat(fullPath + '-wal').catch(() => null) : null;
-              const walMtimeMs = wal?.mtimeMs ?? 0;
-              const walSize = wal?.size ?? 0;
+              const walSize = wal && wal.size > 0 ? wal.size : 0;
+              const walMtimeMs = walSize > 0 ? (wal?.mtimeMs ?? 0) : 0;
               discoveredStats.set(fullPath, {
                 dev: st.dev,
                 ino: st.ino,
@@ -335,8 +335,8 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
         size: st.size,
       };
       const walStat = await lstat(`${dbPath}-wal`).catch(() => null);
-      walMtimeMs = walStat?.mtimeMs ?? 0;
-      walSize = walStat?.size ?? 0;
+      walSize = walStat && walStat.size > 0 ? walStat.size : 0;
+      walMtimeMs = walSize > 0 ? (walStat?.mtimeMs ?? 0) : 0;
     }
     sourceId = createHash('sha256').update(JSON.stringify([basename(dbPath), fileStat.ino, fileStat.birthtimeMs])).digest('hex');
     if (!bypassCache) {
@@ -579,8 +579,8 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
   ctx.setFileCacheEntry(dbPath, {
     mtimeMs: after.mtimeMs,
     size: after.size,
-    walMtimeMs: afterWal?.mtimeMs ?? 0,
-    walSize: afterWal?.size ?? 0,
+    walMtimeMs: afterWal && afterWal.size > 0 ? afterWal.mtimeMs : 0,
+    walSize: afterWal && afterWal.size > 0 ? afterWal.size : 0,
     events,
     generationsScanned,
     skippedLargeRecords,

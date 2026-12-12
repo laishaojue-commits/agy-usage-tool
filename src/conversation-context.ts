@@ -634,11 +634,51 @@ export class ConversationContextService {
     if (!st || !st.isFile() || st.isSymbolicLink()) {
       return { exists: false, dbPath: null, mtimeMs: 0 };
     }
+    const activeWalMtimeMs =
+      walSt && walSt.isFile() && !walSt.isSymbolicLink() && walSt.size > 0
+        ? walSt.mtimeMs
+        : 0;
     return {
       exists: true,
       dbPath,
-      mtimeMs: Math.max(st.mtimeMs, walSt?.mtimeMs ?? 0),
+      mtimeMs: Math.max(st.mtimeMs, activeWalMtimeMs),
     };
+  }
+
+  private async filterExistingDescendants(
+    candidates: Array<{ conversationId: string; parentConversationId?: string }>
+  ): Promise<
+    Array<{
+      conversationId: string;
+      parentConversationId?: string;
+      dbPath: string;
+      mtimeMs: number;
+    }>
+  > {
+    const existing: Array<{
+      conversationId: string;
+      parentConversationId?: string;
+      dbPath: string;
+      mtimeMs: number;
+    }> = [];
+    for (let i = 0; i < candidates.length; i += 32) {
+      const batch = candidates.slice(i, i + 32);
+      const stats = await Promise.all(batch.map((c) => this.statConversationDb(c.conversationId)));
+      for (let j = 0; j < batch.length; j++) {
+        const st = stats[j]!;
+        if (st.exists && st.dbPath) {
+          existing.push({
+            conversationId: batch[j]!.conversationId,
+            ...(batch[j]!.parentConversationId
+              ? { parentConversationId: batch[j]!.parentConversationId }
+              : {}),
+            dbPath: st.dbPath,
+            mtimeMs: st.mtimeMs,
+          });
+        }
+      }
+    }
+    return existing;
   }
 
   private async scanConversationDbFilesFallback(): Promise<
@@ -1108,38 +1148,52 @@ export class ConversationContextService {
       enqueueDescendant(explicitCid, targetId);
     }
 
-    // Prioritize running/waiting/not-killed and most recently active members when > 20 members exist.
-    const prioritizedCandidates = [...candidateOrder];
-    if (prioritizedCandidates.length > MAX_EVALUATED_SWARM_MEMBERS) {
-      prioritizedCandidates.sort((a, b) => {
-        const aRow = index.byId.get(a.conversationId);
-        const bRow = index.byId.get(b.conversationId);
-        const aTs = aRow
-          ? Math.max(parseTimestampMs(aRow.lastModifiedRaw), parseTimestampMs(aRow.lastUserInputRaw))
-          : 0;
-        const bTs = bRow
-          ? Math.max(parseTimestampMs(bRow.lastModifiedRaw), parseTimestampMs(bRow.lastUserInputRaw))
-          : 0;
-        const aWeight = statusSortWeight(classifyConversationStatus(aRow, null, aTs, nowMs));
-        const bWeight = statusSortWeight(classifyConversationStatus(bRow, null, bTs, nowMs));
-        if (bWeight !== aWeight) return bWeight - aWeight;
-        return bTs - aTs;
-      });
-    }
+    // Keep only descendants backed by an actual on-disk conversation .db so
+    // non-conversation UUIDs extracted from step payloads never inflate member counts.
+    const prioritizedCandidates = await this.filterExistingDescendants(candidateOrder);
+    prioritizedCandidates.sort((a, b) => {
+      const aRow = index.byId.get(a.conversationId);
+      const bRow = index.byId.get(b.conversationId);
+      const aTs = Math.max(
+        a.mtimeMs,
+        aRow ? parseTimestampMs(aRow.lastModifiedRaw) : 0,
+        aRow ? parseTimestampMs(aRow.lastUserInputRaw) : 0
+      );
+      const bTs = Math.max(
+        b.mtimeMs,
+        bRow ? parseTimestampMs(bRow.lastModifiedRaw) : 0,
+        bRow ? parseTimestampMs(bRow.lastUserInputRaw) : 0
+      );
+      const aWeight = statusSortWeight(classifyConversationStatus(aRow, null, aTs, nowMs));
+      const bWeight = statusSortWeight(classifyConversationStatus(bRow, null, bTs, nowMs));
+      if (bWeight !== aWeight) return bWeight - aWeight;
+      return bTs - aTs;
+    });
 
-    const totalDiscoveredCount = prioritizedCandidates.length;
-    const queue = prioritizedCandidates.slice(0, MAX_EVALUATED_SWARM_MEMBERS);
+    const verifiedMemberIds = new Set<string>(
+      prioritizedCandidates.map((c) => c.conversationId)
+    );
+    const queue: Array<{
+      conversationId: string;
+      parentConversationId?: string;
+      dbPath?: string;
+      mtimeMs?: number;
+    }> = prioritizedCandidates.slice(0, MAX_EVALUATED_SWARM_MEMBERS);
+    const overflowCandidates = prioritizedCandidates.slice(MAX_EVALUATED_SWARM_MEMBERS);
     const members: SwarmMemberContextSnapshot[] = [];
 
     while (queue.length > 0) {
       const wave = queue.splice(0, SWARM_MEMBER_READ_CONCURRENCY);
       const waveResults = await Promise.all(
         wave.map(async (entry) => {
-          const childStat = await this.statConversationDb(entry.conversationId);
+          const childStat = entry.dbPath
+            ? { exists: true, dbPath: entry.dbPath, mtimeMs: entry.mtimeMs ?? 0 }
+            : await this.statConversationDb(entry.conversationId);
           const childSummary = index.byId.get(entry.conversationId);
           if (!childStat.exists || !childStat.dbPath) {
             return null;
           }
+          verifiedMemberIds.add(entry.conversationId);
           const childMetrics = await this.engine.getConversationMetrics({
             conversationId: entry.conversationId,
             dbPathOverride: childStat.dbPath,
@@ -1222,6 +1276,18 @@ export class ConversationContextService {
       else if (m.status === 'waiting') waitingCount++;
       else completedCount++;
     }
+    for (const overflow of overflowCandidates) {
+      const oRow = index.byId.get(overflow.conversationId);
+      const oTs = Math.max(
+        overflow.mtimeMs,
+        oRow ? parseTimestampMs(oRow.lastModifiedRaw) : 0,
+        oRow ? parseTimestampMs(oRow.lastUserInputRaw) : 0
+      );
+      const oStatus = classifyConversationStatus(oRow, null, oTs, nowMs);
+      if (oStatus === 'running') runningCount++;
+      else if (oStatus === 'waiting') waitingCount++;
+      else completedCount++;
+    }
 
     let swarmTotals: SwarmTotalsSnapshot | null = null;
     if (members.length > 0) {
@@ -1261,7 +1327,7 @@ export class ConversationContextService {
       const roundedCost = Math.round(costSum * 1e8) / 1e8;
 
       swarmTotals = {
-        memberCount: Math.max(totalDiscoveredCount, members.length),
+        memberCount: Math.max(verifiedMemberIds.size, members.length),
         evaluatedMemberCount: members.length,
         runningCount,
         waitingCount,
@@ -1299,7 +1365,8 @@ export class ConversationContextService {
       status: overallStatus,
       lastActiveAt: Math.max(
         mainLastActiveAt,
-        ...members.map((m) => m.lastActiveAt)
+        ...members.map((m) => m.lastActiveAt),
+        ...overflowCandidates.map((o) => o.mtimeMs)
       ),
       updatedAt: nowMs,
       steps: mainMetrics.session.steps,
@@ -1318,8 +1385,17 @@ export class ConversationContextService {
     memberCount: number;
     dbFileNames: string[];
   }> {
-    const snap = await this.getConversationContextSnapshot(conversationId);
-    if (!snap.available || !snap.conversationId) {
+    const requestedId =
+      typeof conversationId === 'string' && SAFE_CONVERSATION_ID_RE.test(conversationId.trim())
+        ? conversationId.trim().toLowerCase()
+        : '';
+    const [index, listRes] = await Promise.all([
+      this.loadSummariesIndex(),
+      requestedId ? Promise.resolve(null) : this.listRecentConversations({ limit: 30 }),
+    ]);
+
+    let targetId = requestedId || listRes?.focusedId || listRes?.recommendedId || null;
+    if (!targetId) {
       return {
         rootConversationId: null,
         title: '',
@@ -1328,17 +1404,90 @@ export class ConversationContextService {
         dbFileNames: [],
       };
     }
-    const ids = new Set<string>([snap.conversationId.trim().toLowerCase()]);
-    for (const member of snap.members) {
-      const cid = member.conversationId?.trim().toLowerCase();
-      if (cid && SAFE_CONVERSATION_ID_RE.test(cid)) ids.add(cid);
+
+    let mainDbStat = await this.statConversationDb(targetId);
+    if (!mainDbStat.exists || !mainDbStat.dbPath) {
+      if (requestedId) {
+        const fallbackList = await this.listRecentConversations({ limit: 30 });
+        const fallbackId = fallbackList.focusedId || fallbackList.recommendedId;
+        if (fallbackId && fallbackId !== requestedId) {
+          targetId = fallbackId;
+          mainDbStat = await this.statConversationDb(targetId);
+        }
+      }
+      if (!mainDbStat.exists || !mainDbStat.dbPath) {
+        return {
+          rootConversationId: null,
+          title: '',
+          status: 'completed',
+          memberCount: 0,
+          dbFileNames: [],
+        };
+      }
     }
+
+    if (!index.foundTable) {
+      await this.engine.getConversationMetrics({
+        conversationId: targetId,
+        dbPathOverride: mainDbStat.dbPath,
+      });
+    }
+
+    const candidateOrder: Array<{ conversationId: string; parentConversationId?: string }> = [];
+    const seen = new Set<string>([targetId]);
+    const enqueue = (cidRaw: string, parentId: string) => {
+      const cid = cidRaw.trim().toLowerCase();
+      if (!SAFE_CONVERSATION_ID_RE.test(cid) || seen.has(cid)) return;
+      seen.add(cid);
+      candidateOrder.push({ conversationId: cid, parentConversationId: parentId });
+    };
+    for (const d of this.collectSummaryDescendants(targetId, index)) {
+      enqueue(d.conversationId, d.parentConversationId ?? targetId);
+    }
+    for (const explicitCid of this.engine.getCachedDiscoveredChildIds(targetId, mainDbStat.dbPath)) {
+      enqueue(explicitCid, targetId);
+    }
+
+    const existingMembers = await this.filterExistingDescendants(candidateOrder);
+    const nowMs = Date.now();
+    const mainSummary = index.byId.get(targetId);
+    const mainSummaryTs = mainSummary
+      ? Math.max(
+          parseTimestampMs(mainSummary.lastModifiedRaw),
+          parseTimestampMs(mainSummary.lastUserInputRaw)
+        )
+      : 0;
+    let status = classifyConversationStatus(
+      mainSummary,
+      this.engine.getLastSubstantiveStepSnapshot(targetId, mainDbStat.dbPath),
+      Math.max(mainDbStat.mtimeMs, mainSummaryTs),
+      nowMs
+    );
+    for (const m of existingMembers) {
+      if (status === 'running') break;
+      const row = index.byId.get(m.conversationId);
+      const ts = Math.max(
+        m.mtimeMs,
+        row ? parseTimestampMs(row.lastModifiedRaw) : 0,
+        row ? parseTimestampMs(row.lastUserInputRaw) : 0
+      );
+      const mStatus = classifyConversationStatus(
+        row,
+        this.engine.getLastSubstantiveStepSnapshot(m.conversationId, m.dbPath),
+        ts,
+        nowMs
+      );
+      if (mStatus === 'running') status = 'running';
+      else if (mStatus === 'waiting') status = 'waiting';
+    }
+
+    const ids = [targetId, ...existingMembers.map((m) => m.conversationId)];
     return {
-      rootConversationId: snap.conversationId,
-      title: snap.title,
-      status: snap.status,
-      memberCount: snap.members.length,
-      dbFileNames: [...ids].map((id) => `${id}.db`),
+      rootConversationId: targetId,
+      title: deriveTitleFromSummary(mainSummary, targetId),
+      status,
+      memberCount: existingMembers.length,
+      dbFileNames: ids.map((id) => `${id}.db`),
     };
   }
 }

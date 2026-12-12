@@ -3757,8 +3757,8 @@ export class ConversationMetricsEngine {
 
     const cached = this.cache.get(dbPath);
     const existing = cached?.fileId === dbStat.fileId ? cached : undefined;
-    const walMtimeMs = walStat?.mtimeMs ?? 0;
-    const walSize = walStat?.size ?? 0;
+    const walSize = walStat && walStat.size > 0 ? walStat.size : 0;
+    const walMtimeMs = walSize > 0 ? (walStat?.mtimeMs ?? 0) : 0;
 
     if (
       existing &&

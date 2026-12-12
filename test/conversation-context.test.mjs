@@ -1311,3 +1311,171 @@ test('Focused conversation tracking prioritizes last_user_view_time over backgro
   const exitRes = await client.close();
   assert.equal(exitRes.code, 0);
 });
+
+test('Swarm member count filters phantom UUIDs, ignores 0-byte WAL mtime, preserves full family, and discloses capped display', { timeout: 30000 }, async (t) => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'agy-ctx-swarm-cap-'));
+  const geminiDir = join(tempRoot, 'gemini');
+  const agyDir = join(geminiDir, 'antigravity');
+  const convDir = join(agyDir, 'conversations');
+  const stateDir = join(tempRoot, 'state');
+  await mkdir(convDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  t.after(async () => {
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const mainId = '99999999-9999-4999-8999-999999999999';
+  const totalRealChildren = 22;
+
+  const sdb = new DatabaseSync(join(agyDir, 'conversation_summaries.db'));
+  try {
+    sdb.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        agent_name TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        not_fully_idle numeric NOT NULL DEFAULT false,
+        killed numeric NOT NULL DEFAULT false,
+        last_user_input_time datetime NOT NULL,
+        app_data_dir TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT NOT NULL
+      );
+    `);
+
+    const ins = sdb.prepare(`
+      INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, agent_name, parent_conversation_id,
+        nesting_depth, not_fully_idle, killed, last_user_input_time, app_data_dir
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    ins.run(
+      mainId,
+      'Large Swarm Session',
+      'Coordinating 22 workers',
+      10,
+      new Date(nowMs - 5_000).toISOString(),
+      '',
+      'CASCADE_RUN_STATUS_RUNNING',
+      '',
+      '',
+      0,
+      1,
+      0,
+      new Date(nowMs - 5_000).toISOString(),
+      'antigravity'
+    );
+
+    createConvDb(join(convDir, `${mainId}.db`), {
+      id: mainId,
+      steps: [
+        { idx: 0, stepType: 15, status: 3, metadata: encodeStepMeta({ sec: nowSec - 10, usage: { rawIn: 1000, cachedRead: 9000, out: 100 } }) },
+      ],
+      gens: [
+        { idx: 0, data: encodeGenMeta({ model: 'gemini-4-neon', maxContextTokens: 512_000, stepIndices: [0], usage: { rawIn: 1000, cachedRead: 9000, out: 100 }, sec: nowSec - 10 }) },
+      ],
+    });
+
+    for (let i = 1; i <= totalRealChildren; i++) {
+      const hex = String(i).padStart(4, '0');
+      const cid = `aaaa${hex}-1111-4111-8111-00000000${hex}`;
+      // Worker 1 is 2 hours old (newest), worker 22 is 23 hours old (oldest).
+      const ageMs = (i + 1) * 3_600_000;
+      const oldTs = nowMs - ageMs;
+      const oldSec = Math.floor(oldTs / 1000);
+      ins.run(
+        cid,
+        `Worker ${i}`,
+        '',
+        2,
+        new Date(oldTs).toISOString(),
+        '',
+        'CASCADE_RUN_STATUS_IDLE',
+        `worker-${hex}`,
+        mainId,
+        1,
+        0,
+        1,
+        '0001-01-01 00:00:00+00:00',
+        'antigravity'
+      );
+      const childDbPath = join(convDir, `${cid}.db`);
+      createConvDb(childDbPath, {
+        id: cid,
+        steps: [
+          { idx: 0, stepType: 15, status: 3, metadata: encodeStepMeta({ sec: oldSec, usage: { rawIn: 500, cachedRead: 4500, out: 50 } }) },
+        ],
+        gens: [
+          { idx: 0, data: encodeGenMeta({ model: 'gemini-4-hydrogen', maxContextTokens: 512_000, stepIndices: [0], usage: { rawIn: 500, cachedRead: 4500, out: 50 }, sec: oldSec }) },
+        ],
+      });
+      const oldDate = new Date(oldTs);
+      await utimes(childDbPath, oldDate, oldDate);
+      // Simulate SQLite creating a fresh 0-byte -wal file right now; must NOT pollute lastActiveAt to "just now".
+      const emptyWalPath = `${childDbPath}-wal`;
+      await writeFile(emptyWalPath, Buffer.alloc(0));
+      const freshWalDate = new Date(nowMs - (totalRealChildren - i) * 10);
+      await utimes(emptyWalPath, freshWalDate, freshWalDate);
+    }
+  } finally {
+    sdb.close();
+  }
+
+  const service = new ConversationContextService({ geminiDir, stateDir });
+  // Inject 5 phantom non-conversation UUIDs (no .db on disk) into discovered child IDs.
+  const origGetCached = service['engine'].getCachedDiscoveredChildIds.bind(service['engine']);
+  service['engine'].getCachedDiscoveredChildIds = (cid, dbPathOverride) => [
+    ...origGetCached(cid, dbPathOverride),
+    'ffff0001-0000-4000-8000-000000000001',
+    'ffff0002-0000-4000-8000-000000000002',
+    'ffff0003-0000-4000-8000-000000000003',
+    'ffff0004-0000-4000-8000-000000000004',
+    'ffff0005-0000-4000-8000-000000000005',
+  ];
+
+  const list = await service.listRecentConversations();
+  assert.equal(list.conversations[0].childCount, totalRealChildren);
+
+  const snap = await service.getConversationContextSnapshot(mainId);
+  assert.ok(snap.swarmTotals);
+  assert.equal(snap.swarmTotals.memberCount, totalRealChildren);
+  assert.equal(snap.swarmTotals.evaluatedMemberCount, 20);
+  assert.equal(snap.swarmTotals.completedCount, totalRealChildren);
+  assert.equal(snap.members.length, 20);
+
+  // Members must be ordered newest-first (worker-0001 first, worker-0020 last), NOT inverted by 0-byte WAL mtime.
+  assert.equal(snap.members[0].displayName, 'worker-0001');
+  assert.equal(snap.members[19].displayName, 'worker-0020');
+  // Every member's lastActiveAt must reflect its real old DB timestamp (~2h..21h ago), NOT Date.now().
+  assert.ok(nowMs - snap.members[0].lastActiveAt >= 3_500_000, '0-byte WAL must not reset newest old member to just now');
+  assert.ok(nowMs - snap.members[19].lastActiveAt >= 20 * 3_600_000, '0-byte WAL must not reset oldest shown member to just now');
+
+  // resolveConversationFamily must include ALL 22 real children (not truncated to 20, and excluding 5 phantom UUIDs).
+  const family = await service.resolveConversationFamily(mainId);
+  assert.equal(family.memberCount, totalRealChildren);
+  assert.equal(family.dbFileNames.length, totalRealChildren + 1);
+
+  // UI must transparently disclose capped completed list and totals scope.
+  const ui = await bundleContextFrontendModules(tempRoot);
+  const swarmHtml = ui.renderSwarmMembersSection(snap, { showCompleted: false, expandedMemberId: null });
+  assert.ok(swarmHtml.includes('22 成员'));
+  assert.ok(swarmHtml.includes('已结束成员 (最近 20 / 共 22)'));
+  const totalsHtml = ui.renderSwarmTotalsBar(snap);
+  assert.ok(totalsHtml.includes('1 + 22'));
+  assert.ok(totalsHtml.includes('最近 20 / 共 22 名成员'));
+});

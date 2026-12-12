@@ -445,8 +445,25 @@ export function renderSwarmMembersSection(
   );
   const completedMembers = members.filter((m) => m.status === 'completed');
 
-  const runningCount = activeMembers.filter((m) => m.status === 'running').length;
-  const waitingCount = activeMembers.filter((m) => m.status === 'waiting').length;
+  const runningCount = Math.max(
+    activeMembers.filter((m) => m.status === 'running').length,
+    snapshot.swarmTotals?.runningCount ?? 0
+  );
+  const waitingCount = Math.max(
+    activeMembers.filter((m) => m.status === 'waiting').length,
+    snapshot.swarmTotals?.waitingCount ?? 0
+  );
+  const totalCompletedCount = Math.max(
+    completedMembers.length,
+    snapshot.swarmTotals?.completedCount ?? completedMembers.length
+  );
+  const completedToggleLabel =
+    totalCompletedCount > completedMembers.length
+      ? t('win.context.swarm_completed_toggle_capped', {
+          shown: completedMembers.length,
+          total: totalCompletedCount,
+        })
+      : t('win.context.swarm_completed_toggle', { count: completedMembers.length });
 
   return `
     <div class="gb-card" data-context-swarm>
@@ -497,9 +514,7 @@ export function renderSwarmMembersSection(
                 data-action="context-toggle-completed"
                 aria-expanded="${showCompleted ? 'true' : 'false'}"
               >
-                <span>${escapeHtml(
-                  t('win.context.swarm_completed_toggle', { count: completedMembers.length })
-                )}</span>
+                <span>${escapeHtml(completedToggleLabel)}</span>
                 <span>${showCompleted ? '▾' : '▸'}</span>
               </button>
               ${
@@ -525,11 +540,19 @@ export function renderSwarmTotalsBar(
   const totals = snapshot?.swarmTotals;
   if (!snapshot?.available || !totals) return '';
 
+  const totalsNote =
+    totals.evaluatedMemberCount > 0 && totals.evaluatedMemberCount < totals.memberCount
+      ? t('win.context.swarm_totals_note_capped', {
+          shown: totals.evaluatedMemberCount,
+          total: totals.memberCount,
+        })
+      : t('win.context.swarm_totals_note');
+
   return `
     <div class="gb-card gb-ctx-totals-card" data-context-swarm-totals>
       <div class="gb-card-header" style="margin-bottom:10px">
         <span class="gb-card-title">${escapeHtml(t('win.context.swarm_totals_title'))}</span>
-        <span class="gb-muted-text">${escapeHtml(t('win.context.swarm_totals_note'))}</span>
+        <span class="gb-muted-text">${escapeHtml(totalsNote)}</span>
       </div>
       <div class="gb-ctx-totals-grid">
         <div class="gb-ctx-stat">
