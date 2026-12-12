@@ -125,7 +125,7 @@ export async function initMcpAppBridge(handlers?: McpAppBridgeHandlers): Promise
   if (handlers) mcpHandlers = handlers;
   if (!mcpConnectPromise) {
     mcpConnectPromise = (async () => {
-      const app = new App({ name: 'agy-usage-tool', version: '0.1.2' }, {});
+      const app = new App({ name: 'agy-usage-tool', version: '0.1.3' }, {});
       mcpApp = app;
 
       // Register notification handlers strictly before connect() so initial notifications are never missed.

@@ -6,7 +6,7 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.2` | Yes |
+| `0.1.3` | Yes |
 
 ## L0 Pure Local Read-Only Architecture
 

@@ -163,8 +163,8 @@ const {
 } = pathsMod;
 
 const pkgVersion = await readFile(layout.pkgJsonPath, 'utf8')
-  .then((raw) => JSON.parse(raw).version || '0.1.2')
-  .catch(() => '0.1.2');
+  .then((raw) => JSON.parse(raw).version || '0.1.3')
+  .catch(() => '0.1.3');
 
 const dataDir = resolve(
   cli.dataDir || process.env.GRAVITYBOX_DATA_DIR || join(defaultStateDir(), 'agy-usage-tool')
