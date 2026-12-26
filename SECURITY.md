@@ -1,25 +1,27 @@
 # Security Policy
 
-`agy-usage-tool` is designed strictly around an **L0 Pure Local Read-Only** security boundary.
+`agy-usage-tool` is designed around a **Local Read-Only** security boundary (zero background network calls, zero credential access, zero process probing; allowlisted HTTPS is used solely when the user manually clicks "刷新模型定价").
 
 ## Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.3` | Yes |
+| `0.1.4` | Yes |
 
-## L0 Pure Local Read-Only Architecture
+## Local Read-Only Architecture
 
-`agy-usage-tool` enforces multiple layered controls so it can inspect local Antigravity usage and storage metadata without touching credentials, processes, or external networks:
+`agy-usage-tool` enforces multiple layered controls so it can inspect local Antigravity usage and storage metadata without touching credentials, processes, or external files:
 
-1. **Zero Network / Outbound Calls**:
-   - The backend allowlist (`tools/plugin-allowlist.mjs`) enforces an exact 34-module dependency graph with an AST check prohibiting `fetch()`, `require()`, `eval()`, dynamic `import()`, and external packages.
+1. **Zero Background Network / Allowlisted Manual Pricing Refresh Only**:
+   - The backend allowlist (`tools/plugin-allowlist.mjs`) enforces an exact 34-module dependency graph with an AST check prohibiting `require()`, `eval()`, dynamic `import()`, external packages, and `fetch()` across 33 of 34 modules.
+   - Only `usage-pricing.js` is permitted to call `fetch()`, strictly gated behind an explicit user click (`pricing_sync_check` with `manual: true`) against an exact 4-URL HTTPS allowlist (`raw.githubusercontent.com` and `cdn.jsdelivr.net` mirrors of `laishaojue-commits/agy-usage-tool` and `Enzoo404/gravitybox` `assets/pricing-feed.json`), with manual redirect validation against the same allowlist, 12 s timeout, `2 MiB` response cap, `assertSafeJson`, and full pricing schema validation. Automatic/background pricing sync (`pricing_sync_set`) remains permanently disabled.
+   - Refreshed pricing caches (`remote_pricing.json`, `pricing-sync-status.json`) and UI theme preferences (`ui-prefs.json`) are written solely inside the plugin's isolated data directory (`--data-dir`), never touching Antigravity files or external state directories.
    - The MCP UI HTML (`ui/dist-mcp/mcp-app.html`) embeds a strict Content Security Policy (`default-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'`) with a per-build `sha256-...` inline script hash, and MCP resource metadata declares `csp.connectDomains: []`.
 2. **Zero Process Probing & Zero Credential Access**:
    - Never spawns shells or Win32/macOS process probes (`ps`, `wmic`, PowerShell/CIM), never connects to Named Pipes or Unix sockets, never connects to CDP loopback ports, and never reads OAuth credential files or cloud quota APIs.
 3. **Strict Command & Input Gates**:
    - Mutating actions (such as cache deletion or account switching) are rejected by `read-only-gate.ts` with `READ_ONLY_UNSUPPORTED`.
-   - External/probe commands (such as `quota_probe_live`, `quota_refresh`, `pricing_sync_check`, `hud_set`, `launch_antigravity`) return `PURE_LOCAL_READ_ONLY` without side effects.
+   - External/probe commands (such as `quota_probe_live`, `quota_refresh`, `pricing_sync_set`, `hud_set`, `launch_antigravity`, or non-manual `pricing_sync_check`) return `PURE_LOCAL_READ_ONLY` without side effects.
    - Stdio JSON-RPC frames are capped at `1 MiB` (`MAX_MESSAGE_BYTES`) prior to buffering/parsing, JSON payloads reject prototype-pollution keys via `assertSafeJson`, and `conversationId` parameters are strictly validated against `SAFE_CONVERSATION_ID_RE` (`/^[a-zA-Z0-9_-]{4,128}$/`).
 4. **Symlink & Sidecar File Hardening**:
    - SQLite inspection (`sqlite-path.ts`) resolves the database directory via `realpathSync(dirname(resolved))`—allowing legitimate ancestor-level directory junctions/symlinks (such as a Windows `~/.gemini` junction or macOS `/var -> /private/var`)—while enforcing `lstatSync` regular non-symlink checks (`!isFile() || isSymbolicLink()`) and `realpathSync` parent-directory consistency on the `.db` file and `-wal`/`-shm` sidecars prior to opening read-only connections, strictly rejecting symlinked/reparse-point or directory `.db` and sidecar files (this pre-check is not atomic with the subsequent SQLite open).

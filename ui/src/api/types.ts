@@ -191,8 +191,22 @@ export interface PricingSyncStatus {
   lastCheckSuccess: boolean;
   lastSyncError: string | null;
   feedVersion: string;
+  builtinVersion?: string;
+  usingRemoteCache?: boolean;
   sourceUrl: string;
   modelCount: number;
+}
+
+export interface PricingSyncCheckResponse extends IpcBaseReply {
+  synced?: boolean;
+  unchanged?: boolean;
+  count?: number;
+  sourceUrl?: string;
+  version?: string;
+  previousVersion?: string;
+  updatedAt?: string;
+  addedModels?: string[];
+  status?: PricingSyncStatus;
 }
 
 export interface MaintenanceEntry {

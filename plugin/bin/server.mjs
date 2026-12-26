@@ -38,7 +38,6 @@ const PURE_LOCAL_DISABLED_COMMANDS = new Set([
   'reapply',
   'hud_set',
   'launch_antigravity',
-  'pricing_sync_check',
   'pricing_sync_set',
 ]);
 
@@ -163,8 +162,8 @@ const {
 } = pathsMod;
 
 const pkgVersion = await readFile(layout.pkgJsonPath, 'utf8')
-  .then((raw) => JSON.parse(raw).version || '0.1.3')
-  .catch(() => '0.1.3');
+  .then((raw) => JSON.parse(raw).version || '0.1.4')
+  .catch(() => '0.1.4');
 
 const dataDir = resolve(
   cli.dataDir || process.env.GRAVITYBOX_DATA_DIR || join(defaultStateDir(), 'agy-usage-tool')
@@ -221,8 +220,8 @@ async function ensureContext() {
       appPath,
       browserRunning: async () => false,
     });
-    const usageManager = new LocalUsageStatsManager({ stateDir, geminiDir });
-    const contextService = new ConversationContextService({ stateDir, geminiDir });
+    const usageManager = new LocalUsageStatsManager({ stateDir, geminiDir, pricingDataDir: dataDir });
+    const contextService = new ConversationContextService({ stateDir, geminiDir, pricingDataDir: dataDir });
     await usageManager.hydratePricingCatalog().catch(() => {});
 
     async function buildPricingCatalogPayload() {
@@ -536,6 +535,29 @@ async function ensureContext() {
       if (command === 'pricing_sync_status') {
         await syncActiveOfficialModelsToUsageManager();
         return { ok: true, status: await usageManager.getPricingSyncStatus() };
+      }
+
+      if (command === 'pricing_sync_check') {
+        if (parsed.manual !== true) {
+          return {
+            ok: false,
+            code: 'PURE_LOCAL_READ_ONLY',
+            readOnlyMode: true,
+            error:
+              '自动后台定价同步已禁用；仅支持在设置页由用户手动点击「刷新模型定价」按钮触发白名单 HTTPS 同步。',
+          };
+        }
+        const syncResult = await usageManager.syncRemotePricing({ manual: true });
+        await syncActiveOfficialModelsToUsageManager();
+        if (syncResult.synced) {
+          contextService.clearCache();
+        }
+        const status = await usageManager.getPricingSyncStatus();
+        return {
+          ok: syncResult.synced,
+          ...syncResult,
+          status,
+        };
       }
 
       if (command === 'maintenance_scan') {

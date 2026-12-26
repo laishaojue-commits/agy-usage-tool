@@ -3,13 +3,13 @@
   <h1>agy-usage-tool</h1>
   <p><strong>Antigravity 本地用量分析、双阶段上下文水位与存储体检 MCP App</strong></p>
   <p>纯本地读取 SQLite 对话账本 —— 今天消耗多少 Token、当前上下文剩余几何、Orchestrator 规划/执行与 Swarm 子智能体各自跑到哪一步，一目了然。</p>
-  <p><img src="./assets/readme-badges.svg" width="440" alt="v0.1.3 · 纯本地只读 · Node.js 22.15+ · MIT License" /></p>
+  <p><img src="./assets/readme-badges.svg" width="440" alt="v0.1.4 · 本地只读 · Node.js 22.15+ · MIT License" /></p>
   <p>
     <a href="#界面一览">界面一览</a> ·
     <a href="#多视图详解">多视图详解</a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="#v013-更新说明">v0.1.3 更新</a> ·
+    <a href="#v014-更新说明">v0.1.4 更新</a> ·
     <a href="https://github.com/laishaojue-commits/agy-usage-tool/releases">Releases</a>
   </p>
 </div>
@@ -105,7 +105,7 @@
 | **上下文** | 主对话上下文容量与缓存命中率、Orchestrator 规划/执行双阶段独立水位、Swarm 成员可展开详情与整场协作总消耗汇总 |
 | **用量** | **本对话 / 今日 / 近 7 天 / 近 30 天 / 全部** 五档周期切换、Token/请求维度切换、费用环形图、搜索分页请求流水与内置模型费率版本 |
 | **存储体检** | 纯本地只读扫描运行缓存、历史子智能体归档与受保护核心目录大小分布（严禁任何删除或修改外部文件操作） |
-| **安全边界** | 零外网请求、零 OAuth 凭据读取、零进程/调试端口探测，仅在插件独立数据目录保存外观主题；详情见 [SECURITY.md](./SECURITY.md) |
+| **安全边界** | 默认零后台外联、零 OAuth 凭据读取、零进程/调试端口探测；仅在设置页手动点击「刷新模型定价」时访问白名单 HTTPS 定价源并写入插件独立数据目录；详情见 [SECURITY.md](./SECURITY.md) |
 
 > **说明**：面板中的金额基于内置公开 API 费率做本地等效估算，仅供参考而非实际账单。
 
@@ -117,7 +117,7 @@
 
 ### 方式一：下载 Release 压缩包
 
-1. 前往 [Releases](https://github.com/laishaojue-commits/agy-usage-tool/releases) 下载 **`agy-usage-tool-v0.1.3.zip`**。
+1. 前往 [Releases](https://github.com/laishaojue-commits/agy-usage-tool/releases) 下载 **`agy-usage-tool-v0.1.4.zip`**。
 2. 解压至当前系统的 Antigravity 插件目录，确认打开该目录第一层即可看到 **`plugin.json`**：
 
    | 操作系统 | 插件目标目录 |
@@ -154,11 +154,11 @@ npm run plugin:install
 
 ---
 
-## v0.1.3 更新说明
+## v0.1.4 更新说明
 
-- **修复 Swarm 成员时间误显「刚刚」与排序倒挂**：忽略 0 字节空 `-wal` 文件的 `mtime`，避免已关闭历史子对话被只读打开动作刷新为「刚刚」并颠倒新旧顺序，同时消除大 Swarm 对话重复刷新时的反复缓存失效（78 成员热刷新由十余秒降至数十毫秒）。
-- **对齐 Swarm 成员总数与完整家族统计**：过滤无磁盘 `.db` 的幽灵 UUID，让顶部下拉框、Swarm 头部与底部规模数字严格一致；「上下文」在超过 20 名展示上限时明确标示 `已结束成员 (最近 20 / 共 N)` 及汇总范围；「用量 → 本对话」解除 20 成员截断，完整计入全部子智能体消耗。
-- **v0.1.2 / v0.1.1 / v0.1.0 基础能力延续**：延续精准跟随当前查看对话（`focusedId`）、启动纯内存预热与总览渐进渲染、Studio Zinc / Obsidian 双主题、Orchestrator 双阶段识别与 L0 纯本地只读门禁。
+- **同步最新模型定价目录（`2026-12-20`）**：新增 **Gemini Helium**（`gemini-helium` / `gemini-4-helium` / `MODEL_PLACEHOLDER_M556` / `MODEL_PLACEHOLDER_M559`）与 `gemini-3-pro` 定价，同步 `Gemini Carbon` / `Gemini Argon` 正式标准费率、`Gemini Neon` 512K 参考上下文容量以及无版本号 Gemini 名称/别名映射，并在本仓库内置 `assets/pricing-feed.json`。
+- **新增「手动刷新模型定价」功能**：在「设置」与「用量」页新增「刷新模型定价」按钮；默认保持零后台联网，仅在手动点击时向固定 HTTPS 白名单源（本仓库与上游 `Enzoo404/gravitybox` 的 `pricing-feed.json` 及 jsDelivr 镜像）并行拉取并选取最新版本，经安全与 schema 校验后原子落盘至插件独立数据目录（`remote_pricing.json`）并立即刷新用量与上下文费用估算，无需重启或升级插件即可跟进新模型定价。
+- **历史版本（v0.1.3 / v0.1.2 / v0.1.1 / v0.1.0）能力延续**：延续空 WAL `mtime` 过滤、完整 Swarm 成员对齐、精准跟随当前对话（`focusedId`）、Studio Zinc / Obsidian 双主题与 Orchestrator 双阶段识别。
 
 ---
 
@@ -176,7 +176,7 @@ npm run plugin:zip -- --rebuild
 npm run check:privacy -- --include-build
 ```
 
-打包产物与校验摘要输出在 `artifacts/`（含 `agy-usage-tool-v0.1.3.zip` 与 `SHA256SUMS.txt`），同时强制校验 34 个后端模块 AST 白名单与零隐私/本地路径泄露规则。
+打包产物与校验摘要输出在 `artifacts/`（含 `agy-usage-tool-v0.1.4.zip` 与 `SHA256SUMS.txt`），同时强制校验 34 个后端模块 AST 白名单与零隐私/本地路径泄露规则。
 
 </details>
 

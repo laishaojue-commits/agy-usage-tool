@@ -35,9 +35,11 @@ import {
 } from './usage-types.js';
 import {
   buildPricingSyncStatus,
+  fetchAndPersistRemotePricingFeed,
   loadPricingSyncState,
   loadRawPricingTable,
   resolvePricingTableFromRaw,
+  type ManualPricingSyncResult,
   type PricingSyncMutableState,
 } from './usage-pricing.js';
 import {
@@ -62,8 +64,9 @@ export {
 };
 
 export interface UsageManagerOptions {
-  geminiDir?: string; stateDir?: string; remotePricingUrl?: string;
+  geminiDir?: string; stateDir?: string; pricingDataDir?: string; remotePricingUrl?: string;
   fallbackPricingUrls?: string[]; dataDirectoryName?: DataDirectoryName;
+  fetchImpl?: typeof fetch;
 }
 
 export class LocalUsageStatsManager {
@@ -117,6 +120,8 @@ export class LocalUsageStatsManager {
   private remotePricingCachePath: string;
   private pricingSyncStatePath: string;
   private remotePricingUrl: string;
+  private fetchImpl?: typeof fetch;
+  private pricingSyncInFlight?: Promise<ManualPricingSyncResult>;
   private lastRemoteSyncAt = 0;
   private lastSyncSuccess = false;
   private lastCheckAt = 0;
@@ -141,13 +146,15 @@ export class LocalUsageStatsManager {
     if (options?.dataDirectoryName && !ALLOWED_DATA_DIRECTORY_NAMES.includes(options.dataDirectoryName)) throw new Error(bt('usage.err.official_only'));
     this.dataDirectoryNames = options?.dataDirectoryName ? [options.dataDirectoryName] : ALLOWED_DATA_DIRECTORY_NAMES;
     const stateDir = options?.stateDir ?? (options?.geminiDir && !pathsEqual(options.geminiDir, defaultGeminiDir) ? join(options.geminiDir, '.gravitybox_state') : resolvedDefaultStateDir);
+    const pricingDir = options?.pricingDataDir ?? stateDir;
     this.ledger = new UsageLedger(stateDir);
     this.rateLocksPath = join(stateDir, 'usage-rate-locks.json');
     this.archivedEventsPath = join(stateDir, 'usage-archived-events.json');
-    this.pricingCachePath = join(stateDir, 'api_pricing.json');
-    this.remotePricingCachePath = join(stateDir, 'remote_pricing.json');
-    this.pricingSyncStatePath = join(stateDir, 'pricing-sync-status.json');
+    this.pricingCachePath = join(pricingDir, 'api_pricing.json');
+    this.remotePricingCachePath = join(pricingDir, 'remote_pricing.json');
+    this.pricingSyncStatePath = join(pricingDir, 'pricing-sync-status.json');
     this.remotePricingUrl = options?.remotePricingUrl ?? '';
+    this.fetchImpl = options?.fetchImpl;
   }
 
   async ledgerReview(): Promise<Record<string, unknown>> {
@@ -674,8 +681,59 @@ export class LocalUsageStatsManager {
     await this.syncStatePromise;
   }
 
-  async syncRemotePricing(): Promise<{ synced: boolean; unchanged?: boolean; error?: string; count?: number; sourceUrl?: string; version?: string; updatedAt?: string; healedCount?: number }> {
-    return { synced: false };
+  async syncRemotePricing(options?: {
+    manual?: boolean;
+    fetchImpl?: typeof fetch;
+    feedGroups?: readonly (readonly string[])[];
+    timeoutMs?: number;
+  }): Promise<ManualPricingSyncResult> {
+    if (options?.manual !== true) {
+      return { synced: false };
+    }
+    if (this.pricingSyncInFlight) {
+      return this.pricingSyncInFlight;
+    }
+    const work = (async (): Promise<ManualPricingSyncResult> => {
+      await this.ensureSyncStateLoaded();
+      const beforeCatalog = await this.getRawPricingCatalog().catch(() => null);
+      const existingModelKeys = beforeCatalog ? new Set(Object.keys(beforeCatalog.raw)) : undefined;
+      const snapshot = this.pricingSyncStateSnapshot();
+      const result = await fetchAndPersistRemotePricingFeed({
+        remotePricingCachePath: this.remotePricingCachePath,
+        pricingSyncStatePath: this.pricingSyncStatePath,
+        state: snapshot,
+        fetchImpl: options.fetchImpl ?? this.fetchImpl,
+        feedGroups: options.feedGroups,
+        timeoutMs: options.timeoutMs,
+        existingModelKeys,
+      });
+      this.applyPricingSyncState(snapshot);
+      this.syncStateLoaded = true;
+      if (result.synced) {
+        this.pricingRevisionSeq += 1;
+        this.fileCache.clear();
+        this.totalCachedEvents = 0;
+        this.usageLedgerEvents.clear();
+        this.legacyKeyIndex.clear();
+        this.usageLedgerLoaded = false;
+        this.cachedSummariesByAccount.clear();
+        this.lastAggregationKeysByAccount.clear();
+        this.snapshots.clear();
+        this.discoveredStats.clear();
+        this.rateLocks = Object.create(null);
+        this.rateLocksLoaded = false;
+        this.rateLocksUnavailable = false;
+        this.rateLocksFileFatal = false;
+        await this.hydratePricingCatalog();
+      }
+      return result;
+    })().finally(() => {
+      if (this.pricingSyncInFlight === work) {
+        this.pricingSyncInFlight = undefined;
+      }
+    });
+    this.pricingSyncInFlight = work;
+    return work;
   }
 
   async getPricingSyncStatus(): Promise<{
@@ -686,6 +744,8 @@ export class LocalUsageStatsManager {
     lastCheckSuccess: boolean;
     lastSyncError: string | null;
     feedVersion: string;
+    builtinVersion: string;
+    usingRemoteCache: boolean;
     sourceUrl: string;
     modelCount: number;
   }> {

@@ -1,4 +1,5 @@
-import { atomicJson, readBoundedText, readOptionalJson } from './files.js';
+import { createHash } from 'node:crypto';
+import { atomicJson, readBoundedText, readOptionalJson, sanitizeError } from './files.js';
 import {
   FEED_MODEL_KEYS,
   resetAndRegisterRemoteModelMetadata,
@@ -6,7 +7,9 @@ import {
 } from './model-catalog.js';
 import {
   DEFAULT_API_PRICES,
+  DEFAULT_PRICING_FEED_GROUPS,
   PRICING_METADATA,
+  isAllowedPricingFeedUrl,
   isInternalNonChatModelId,
   mergePricingEntries,
   resolvePricingFromTable,
@@ -15,6 +18,7 @@ import {
   type ApiPricingEntry,
   type ApiPricingInterval,
 } from './pricing.js';
+import { assertSafeJson } from './safe-input.js';
 import { bt } from './i18n.js';
 
 export interface PricingSyncMutableState {
@@ -253,6 +257,10 @@ export function buildPricingSyncStatus(options: {
     ? PRICING_METADATA.version
     : rawVersion;
   const effectiveCheckAt = Math.max(state.lastCheckAt, state.lastRemoteSyncAt);
+  const usingRemoteCache = Boolean(
+    state.lastRemoteSyncAt > 0 &&
+    (cmpRawToBuiltin === null || cmpRawToBuiltin >= 0)
+  );
   return {
     autoSyncEnabled,
     lastSyncAt: state.lastRemoteSyncAt,
@@ -261,6 +269,8 @@ export function buildPricingSyncStatus(options: {
     lastCheckSuccess: state.lastCheckAt ? state.lastCheckSuccess : state.lastSyncSuccess,
     lastSyncError: state.lastSyncError,
     feedVersion: effectiveVersion,
+    builtinVersion: PRICING_METADATA.version,
+    usingRemoteCache,
     sourceUrl: state.lastSyncedSourceUrl || remotePricingUrl,
     modelCount,
   };
@@ -271,4 +281,345 @@ export async function saveCustomPricingCache(
   table: Record<string, ApiPricing | ApiPricingInterval[]>
 ): Promise<void> {
   await atomicJson(pricingCachePath, validateRawPrices(table));
+}
+
+const MAX_REMOTE_PRICING_BYTES = 2 * 1024 * 1024;
+const REMOTE_PRICING_FETCH_TIMEOUT_MS = 12_000;
+const MAX_REMOTE_PRICING_REDIRECTS = 2;
+
+export interface ParsedRemotePricingCandidate {
+  sourceUrl: string;
+  groupIndex: number;
+  feedVersion: string;
+  feedUpdatedAt: string;
+  sha256: string;
+  prices: Record<string, ApiPricingEntry>;
+  aliases?: Record<string, string>;
+  models?: Record<string, { displayName?: string; capacityTokens?: number }>;
+  activeModels?: string[];
+  feedModels?: string[];
+}
+
+export interface ManualPricingSyncResult {
+  synced: boolean;
+  unchanged?: boolean;
+  error?: string;
+  count?: number;
+  sourceUrl?: string;
+  version?: string;
+  previousVersion?: string;
+  updatedAt?: string;
+  addedModels?: string[];
+  healedCount?: number;
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const declaredLen = Number(response.headers.get('content-length') ?? '');
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    throw new Error(`Remote pricing feed exceeds ${maxBytes} bytes`);
+  }
+  const body = response.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`Remote pricing feed exceeds ${maxBytes} bytes`);
+    }
+    return text;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Remote pricing feed exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+async function fetchAllowlistedJson(
+  initialUrl: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number
+): Promise<{ finalUrl: string; rawText: string }> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= MAX_REMOTE_PRICING_REDIRECTS; hop += 1) {
+    if (!isAllowedPricingFeedUrl(currentUrl)) {
+      throw new Error('Blocked non-allowlisted pricing feed URL');
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('Pricing feed request timed out')), timeoutMs);
+    timer.unref?.();
+    try {
+      const response = await fetchImpl(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache',
+        },
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location || hop === MAX_REMOTE_PRICING_REDIRECTS) {
+          throw new Error(`Unexpected redirect (${response.status})`);
+        }
+        const resolvedNext = new URL(location, currentUrl).href;
+        if (!isAllowedPricingFeedUrl(resolvedNext)) {
+          throw new Error('Blocked redirect to non-allowlisted pricing host');
+        }
+        currentUrl = resolvedNext;
+        continue;
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const rawText = await readBoundedResponseText(response, MAX_REMOTE_PRICING_BYTES);
+      return { finalUrl: currentUrl, rawText };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('Too many redirects');
+}
+
+export function parseAndValidateRemotePricingFeed(
+  rawText: string,
+  sourceUrl: string,
+  groupIndex: number
+): ParsedRemotePricingCandidate {
+  const parsed = JSON.parse(rawText);
+  assertSafeJson(parsed);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid pricing feed JSON root');
+  }
+  const rec = parsed as Record<string, unknown>;
+  const rawPrices = rec.prices && typeof rec.prices === 'object' && !Array.isArray(rec.prices)
+    ? rec.prices
+    : null;
+  if (!rawPrices) {
+    throw new Error('Pricing feed missing prices object');
+  }
+  const validatedPrices = validateRawPrices(rawPrices);
+  if (Object.keys(validatedPrices).length === 0) {
+    throw new Error('Pricing feed contains zero valid models');
+  }
+  const rawVersion =
+    typeof rec.version === 'string' && rec.version.trim()
+      ? rec.version.trim()
+      : (typeof rec.feedVersion === 'string' && rec.feedVersion.trim() ? rec.feedVersion.trim() : '');
+  if (!rawVersion || rawVersion.length > 64) {
+    throw new Error('Pricing feed missing valid version');
+  }
+  const rawUpdatedAt =
+    typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+      ? rec.updatedAt.trim()
+      : (typeof rec.feedUpdatedAt === 'string' && rec.feedUpdatedAt.trim() ? rec.feedUpdatedAt.trim() : '');
+  const meta = sanitizeRemoteModelMetadata(rec);
+  const normalizedCanonical = JSON.stringify({
+    version: rawVersion,
+    updatedAt: rawUpdatedAt,
+    prices: validatedPrices,
+    aliases: meta.aliases ?? {},
+    models: meta.models ?? {},
+    activeModels: meta.activeModels ?? [],
+    feedModels: meta.feedModels ?? [],
+  });
+  const sha256 = createHash('sha256').update(normalizedCanonical).digest('hex');
+  return {
+    sourceUrl,
+    groupIndex,
+    feedVersion: rawVersion,
+    feedUpdatedAt: rawUpdatedAt,
+    sha256,
+    prices: validatedPrices,
+    ...(meta.aliases ? { aliases: meta.aliases } : {}),
+    ...(meta.models ? { models: meta.models } : {}),
+    ...(meta.activeModels ? { activeModels: meta.activeModels } : {}),
+    ...(meta.feedModels ? { feedModels: meta.feedModels } : {}),
+  };
+}
+
+function selectFreshestCandidate(
+  candidates: readonly ParsedRemotePricingCandidate[]
+): ParsedRemotePricingCandidate | null {
+  if (candidates.length === 0) return null;
+  let best = candidates[0]!;
+  for (let i = 1; i < candidates.length; i += 1) {
+    const next = candidates[i]!;
+    const cmp = compareFeedFreshness(
+      { version: next.feedVersion, updatedAt: next.feedUpdatedAt },
+      { version: best.feedVersion, updatedAt: best.feedUpdatedAt }
+    );
+    if (cmp !== null && cmp > 0) {
+      best = next;
+    } else if (cmp === 0 && next.groupIndex < best.groupIndex) {
+      best = next;
+    }
+  }
+  return best;
+}
+
+export async function fetchAndPersistRemotePricingFeed(options: {
+  remotePricingCachePath: string;
+  pricingSyncStatePath: string;
+  state: PricingSyncMutableState;
+  feedGroups?: readonly (readonly string[])[];
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  existingModelKeys?: ReadonlySet<string>;
+}): Promise<ManualPricingSyncResult> {
+  const groups = options.feedGroups && options.feedGroups.length > 0
+    ? options.feedGroups
+    : DEFAULT_PRICING_FEED_GROUPS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? REMOTE_PRICING_FETCH_TIMEOUT_MS;
+  const nowMs = Date.now();
+  const previousVersion = options.state.lastSyncedVersion || PRICING_METADATA.version;
+  const errors: string[] = [];
+
+  const groupResults = await Promise.all(
+    groups.map(async (urls, groupIndex): Promise<ParsedRemotePricingCandidate | null> => {
+      for (const rawUrl of urls) {
+        if (!isAllowedPricingFeedUrl(rawUrl)) {
+          errors.push('non-allowlisted URL blocked');
+          continue;
+        }
+        try {
+          const { finalUrl, rawText } = await fetchAllowlistedJson(rawUrl, fetchImpl, timeoutMs);
+          return parseAndValidateRemotePricingFeed(rawText, finalUrl, groupIndex);
+        } catch (err) {
+          errors.push(sanitizeError(err instanceof Error ? err.message : String(err)));
+        }
+      }
+      return null;
+    })
+  );
+
+  const validCandidates = groupResults.filter(
+    (item): item is ParsedRemotePricingCandidate => item !== null
+  );
+  const winner = selectFreshestCandidate(validCandidates);
+
+  if (!winner) {
+    const errMsg = errors[0] || '所有允许的定价源均不可达或格式无效';
+    options.state.lastCheckAt = nowMs;
+    options.state.lastCheckSuccess = false;
+    options.state.lastSyncError = errMsg;
+    await atomicJson(options.pricingSyncStatePath, {
+      lastCheckAt: options.state.lastCheckAt,
+      lastCheckSuccess: false,
+      lastSyncError: errMsg,
+      lastSyncedVersion: options.state.lastSyncedVersion,
+      lastSyncedUpdatedAt: options.state.lastSyncedUpdatedAt ?? '',
+      lastSyncedSourceUrl: options.state.lastSyncedSourceUrl,
+      lastSyncedSha256: options.state.lastSyncedSha256 ?? '',
+    }).catch(() => {});
+    return {
+      synced: false,
+      error: errMsg,
+      previousVersion,
+    };
+  }
+
+  const cmpToBuiltin = compareFeedFreshness(
+    { version: winner.feedVersion, updatedAt: winner.feedUpdatedAt },
+    { version: PRICING_METADATA.version, updatedAt: PRICING_METADATA.updatedAt }
+  );
+  const isOlderThanBuiltin = cmpToBuiltin !== null && cmpToBuiltin < 0;
+  const count = Object.keys(winner.prices).length;
+
+  if (isOlderThanBuiltin) {
+    options.state.lastCheckAt = nowMs;
+    options.state.lastCheckSuccess = true;
+    options.state.lastSyncError = null;
+    await atomicJson(options.pricingSyncStatePath, {
+      lastCheckAt: options.state.lastCheckAt,
+      lastCheckSuccess: true,
+      lastSyncError: null,
+      lastSyncedVersion: options.state.lastSyncedVersion,
+      lastSyncedUpdatedAt: options.state.lastSyncedUpdatedAt ?? '',
+      lastSyncedSourceUrl: options.state.lastSyncedSourceUrl,
+      lastSyncedSha256: options.state.lastSyncedSha256 ?? '',
+    });
+    return {
+      synced: true,
+      unchanged: true,
+      count,
+      sourceUrl: winner.sourceUrl,
+      version: PRICING_METADATA.version,
+      previousVersion,
+      updatedAt: PRICING_METADATA.updatedAt,
+      addedModels: [],
+    };
+  }
+
+  const unchanged = Boolean(
+    options.state.lastSyncedSha256 &&
+    options.state.lastSyncedSha256 === winner.sha256 &&
+    options.state.lastRemoteSyncAt > 0
+  );
+
+  const syncedAtIso = new Date(nowMs).toISOString();
+  const existingKeys = options.existingModelKeys ?? new Set(Object.keys(DEFAULT_API_PRICES));
+  const addedModels = Object.keys(winner.prices).filter((k) => !existingKeys.has(k));
+
+  if (!unchanged) {
+    await atomicJson(options.remotePricingCachePath, {
+      schema: 1,
+      syncedAt: syncedAtIso,
+      sourceUrl: winner.sourceUrl,
+      feedVersion: winner.feedVersion,
+      feedUpdatedAt: winner.feedUpdatedAt,
+      updatedAt: winner.feedUpdatedAt,
+      sha256: winner.sha256,
+      prices: winner.prices,
+      ...(winner.aliases ? { aliases: winner.aliases } : {}),
+      ...(winner.models ? { models: winner.models } : {}),
+      ...(winner.activeModels ? { activeModels: winner.activeModels } : {}),
+      ...(winner.feedModels ? { feedModels: winner.feedModels } : {}),
+    });
+    options.state.lastRemoteSyncAt = nowMs;
+    options.state.lastSyncSuccess = true;
+    options.state.lastSyncedSourceUrl = winner.sourceUrl;
+    options.state.lastSyncedVersion = winner.feedVersion;
+    options.state.lastSyncedUpdatedAt = winner.feedUpdatedAt;
+    options.state.lastSyncedSha256 = winner.sha256;
+  }
+
+  options.state.lastCheckAt = nowMs;
+  options.state.lastCheckSuccess = true;
+  options.state.lastSyncError = null;
+
+  await atomicJson(options.pricingSyncStatePath, {
+    lastCheckAt: options.state.lastCheckAt,
+    lastCheckSuccess: true,
+    lastSyncError: null,
+    lastSyncedVersion: options.state.lastSyncedVersion,
+    lastSyncedUpdatedAt: options.state.lastSyncedUpdatedAt ?? '',
+    lastSyncedSourceUrl: options.state.lastSyncedSourceUrl,
+    lastSyncedSha256: options.state.lastSyncedSha256 ?? '',
+  });
+
+  return {
+    synced: true,
+    unchanged,
+    count,
+    sourceUrl: winner.sourceUrl,
+    version: winner.feedVersion,
+    previousVersion,
+    updatedAt: winner.feedUpdatedAt,
+    addedModels,
+  };
 }

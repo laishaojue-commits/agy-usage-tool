@@ -190,6 +190,7 @@ test('Single-file MCP App HTML, plugin manifest, and 34-module AST allowlist val
   assert.equal(/<style\b/i.test(html), true, 'mcp-app.html must inline CSS styles');
   assert.equal(/<script\b/i.test(html), true, 'mcp-app.html must inline JS bundle');
   assert.equal(html.includes('agy_usage_tool_ipc'), true, 'mcp-app.html must call agy_usage_tool_ipc');
+  assert.equal(html.includes('refresh-pricing'), true, 'mcp-app.html must include manual refresh-pricing action');
   assert.equal(html.includes('gravitybox_ipc'), false, 'mcp-app.html must not call legacy gravitybox_ipc');
   assert.equal(html.includes('open_gravitybox'), false, 'mcp-app.html must not reference legacy open_gravitybox');
   assert.ok((html.match(/data:image\/png;base64,/g) || []).length >= 4, 'mcp-app.html must inline PNG icons');
@@ -203,18 +204,18 @@ test('Single-file MCP App HTML, plugin manifest, and 34-module AST allowlist val
   }
   assert.equal(pluginJson.name, 'agy-usage-tool');
   assert.equal(pluginJson.displayName, 'agy-usage-tool');
-  assert.equal(pluginJson.version, '0.1.3');
+  assert.equal(pluginJson.version, '0.1.4');
   assert.equal(pluginJson.logo, 'assets/logo.png');
   assert.equal(pluginJson.suggestedPrompts.length, 3);
   assert.equal(pluginJson.suggestedPrompts.every((p) => p.includes('agy-usage-tool')), true);
 
   const pluginPkg = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
   assert.equal(pluginPkg.name, 'agy-usage-tool');
-  assert.equal(pluginPkg.version, '0.1.3');
+  assert.equal(pluginPkg.version, '0.1.4');
 
   const pluginReadme = await readFile(join(pluginDir, 'README.md'), 'utf8');
   assert.equal(pluginReadme.includes('# agy-usage-tool'), true);
-  assert.equal(pluginReadme.includes('Pure Local Read-Only') || pluginReadme.includes('纯本地只读'), true);
+  assert.equal(pluginReadme.includes('Pure Local Read-Only') || pluginReadme.includes('纯本地只读') || pluginReadme.includes('本地只读'), true);
 
   const mcpCfg = JSON.parse(await readFile(join(pluginDir, 'mcp_config.json'), 'utf8'));
   assert.equal(mcpCfg.mcpServers.gravitybox, undefined);
@@ -277,10 +278,10 @@ test('Stdio MCP Server protocol contract, pure local read-only gate, and UI pref
   const init = await client.request('initialize', {
     protocolVersion: '2025-11-21',
     capabilities: {},
-    clientInfo: { name: 'agy-usage-tool-test', version: '0.1.3' },
+    clientInfo: { name: 'agy-usage-tool-test', version: '0.1.4' },
   });
   assert.equal(init.serverInfo?.name, 'agy-usage-tool');
-  assert.equal(init.serverInfo?.version, '0.1.3');
+  assert.equal(init.serverInfo?.version, '0.1.4');
   assert.ok(init.capabilities?.tools, 'Server must declare tools capability');
   assert.ok(init.capabilities?.resources, 'Server must declare resources capability');
   client.notify('notifications/initialized', {});
@@ -377,7 +378,10 @@ test('Stdio MCP Server protocol contract, pure local read-only gate, and UI pref
 
   const pricing = await callIpc({ command: 'api_pricing_get' });
   assert.equal(pricing.ok, true);
+  assert.equal(pricing.status?.feedVersion, '2026-12-20');
+  assert.ok(pricing.prices?.['gemini-helium'], 'Built-in 2026-12-20 catalog must expose gemini-helium pricing');
 
+  // Non-manual pricing_sync_check and automatic pricing_sync_set must remain rejected without network side effects
   for (const command of ['pricing_sync_check', 'pricing_sync_set']) {
     const reply = await callIpc({ command, enabled: true });
     assert.equal(reply.ok, false);
@@ -510,7 +514,7 @@ test('Self-contained plugin install runs isolated and cleans legacy gravitybox a
   const init = await client.request('initialize', {
     protocolVersion: '2025-11-21',
     capabilities: {},
-    clientInfo: { name: 'agy-usage-tool-installed-test', version: '0.1.3' },
+    clientInfo: { name: 'agy-usage-tool-installed-test', version: '0.1.4' },
   });
   assert.equal(init.serverInfo?.name, 'agy-usage-tool');
   client.notify('notifications/initialized', {});
@@ -788,7 +792,7 @@ test('installPlugin marks locked backup and locked legacy agy-usage manifests sa
       return rename(from, to);
     },
   });
-  assert.equal(JSON.parse(await readFile(join(defaults.dest, 'plugin.json'), 'utf8')).version, '0.1.3');
+  assert.equal(JSON.parse(await readFile(join(defaults.dest, 'plugin.json'), 'utf8')).version, '0.1.4');
   assert.equal(existsSync(join(defaults.dest, 'backend', 'dist', 'stale-module.js')), false);
 });
 

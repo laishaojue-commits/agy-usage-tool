@@ -515,6 +515,7 @@ export class ConversationContextService {
     geminiDir?: string;
     conversationsDir?: string;
     stateDir?: string;
+    pricingDataDir?: string;
     engine?: ConversationMetricsEngine;
   }) {
     const baseGemini = options?.geminiDir ?? join(homedir(), '.gemini');
@@ -527,6 +528,7 @@ export class ConversationContextService {
         geminiDir: options?.geminiDir,
         conversationsDir: options?.conversationsDir,
         stateDir: options?.stateDir,
+        pricingDataDir: options?.pricingDataDir,
       });
   }
 

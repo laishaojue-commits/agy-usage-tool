@@ -343,8 +343,23 @@ export function renderUsageView(state: {
             )}
           </div>
         </div>
-        <div class="gb-row-right">
-          <span class="gb-badge ok">${escapeHtml(t('win.usage.pricing_never'))}</span>
+        <div class="gb-row-right" style="display:flex;align-items:center;gap:8px">
+          <span class="gb-badge ok">${escapeHtml(
+            pricingStatus?.lastCheckAt
+              ? t('win.usage.pricing_synced', { time: formatTimestamp(pricingStatus.lastCheckAt) })
+              : t('win.usage.pricing_never')
+          )}</span>
+          <button
+            class="gb-btn sm"
+            data-action="refresh-pricing"
+            ${busyAction === 'pricing' ? 'disabled' : ''}
+          >
+            ${escapeHtml(
+              busyAction === 'pricing'
+                ? t('win.settings.pricing_refreshing_btn')
+                : t('win.usage.pricing_refresh_btn')
+            )}
+          </button>
         </div>
       </div>
     </div>

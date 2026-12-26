@@ -71,11 +71,36 @@ export interface ApiPricingInterval {
 
 export type ApiPricingEntry = ApiPricing | ApiPricingInterval[];
 
-export const DEFAULT_PRICING_FEED_URLS = [
-  'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json',
-  'https://cdn.jsdelivr.net/gh/Enzoo404/gravitybox@main/assets/pricing-feed.json',
-  'https://api.github.com/repos/Enzoo404/gravitybox/contents/assets/pricing-feed.json?ref=main',
-];
+export const DEFAULT_PRICING_FEED_GROUPS: readonly (readonly string[])[] = Object.freeze([
+  Object.freeze([
+    'https://raw.githubusercontent.com/laishaojue-commits/agy-usage-tool/main/assets/pricing-feed.json',
+    'https://cdn.jsdelivr.net/gh/laishaojue-commits/agy-usage-tool@main/assets/pricing-feed.json',
+  ]),
+  Object.freeze([
+    'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json',
+    'https://cdn.jsdelivr.net/gh/Enzoo404/gravitybox@main/assets/pricing-feed.json',
+  ]),
+]);
+
+export const DEFAULT_PRICING_FEED_URLS: readonly string[] = Object.freeze(
+  DEFAULT_PRICING_FEED_GROUPS.flat()
+);
+
+export const ALLOWED_PRICING_FEED_URLS: ReadonlySet<string> = new Set(DEFAULT_PRICING_FEED_URLS);
+
+export function isAllowedPricingFeedUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    return ALLOWED_PRICING_FEED_URLS.has(parsed.href);
+  } catch {
+    return false;
+  }
+}
 
 export const PRICING_METADATA = {
   version: CATALOG_PRICING_VERSION || '2026-11-13',

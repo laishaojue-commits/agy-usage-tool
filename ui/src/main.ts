@@ -13,6 +13,7 @@ import type {
   ConversationContextSummaryItem,
   DashboardSummaryResponse,
   MaintenanceScanResponse,
+  PricingSyncCheckResponse,
   PricingSyncStatus,
   RuntimeInfo,
   StatusResponse,
@@ -563,6 +564,8 @@ async function loadViewPayload(view: ViewId, force: boolean): Promise<void> {
     await Promise.all([loadUsage(force), loadPricingStatus()]);
   } else if (view === 'storage') {
     await loadStorageScan();
+  } else if (view === 'settings') {
+    await loadPricingStatus();
   } else if (view === 'about') {
     await loadAboutPing();
   }
@@ -692,6 +695,60 @@ async function handleAction(action: string) {
     return;
   }
 
+  if (action === 'refresh-pricing') {
+    if (state.busyAction === 'pricing') return;
+    state.busyAction = 'pricing';
+    flushRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
+    try {
+      const res = await ipcCall<PricingSyncCheckResponse>({
+        command: 'pricing_sync_check',
+        manual: true,
+      });
+      if (res.status) {
+        state.pricingStatus = res.status;
+      } else {
+        await loadPricingStatus();
+      }
+      if (res.ok) {
+        state.dashboard = null;
+        state.usage = null;
+        state.events = null;
+        state.overviewContextSnapshot = null;
+        state.contextSnapshot = null;
+        if (state.activeView === 'usage') {
+          await loadUsage(true);
+        }
+        const version = res.version || state.pricingStatus?.feedVersion || '--';
+        const count = state.pricingStatus?.modelCount ?? res.count ?? '--';
+        const added = Array.isArray(res.addedModels) ? res.addedModels.filter(Boolean) : [];
+        if (res.unchanged) {
+          pushToast(t('win.settings.pricing_toast_unchanged', { version, count }));
+        } else if (added.length > 0) {
+          const preview = added.slice(0, 3).join(', ') + (added.length > 3 ? '…' : '');
+          pushToast(t('win.settings.pricing_toast_updated_new', { version, models: preview, count }));
+        } else {
+          pushToast(t('win.settings.pricing_toast_updated', { version, count }));
+        }
+      } else {
+        pushToast(
+          t('win.settings.pricing_toast_failed', {
+            error: res.error || t('assistant.action_incomplete'),
+          })
+        );
+      }
+    } catch (err) {
+      pushToast(
+        t('win.settings.pricing_toast_failed', {
+          error: err instanceof Error ? err.message : t('assistant.action_incomplete'),
+        })
+      );
+    } finally {
+      state.busyAction = null;
+      scheduleRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
+    }
+    return;
+  }
+
   if (action === 'scan-storage') {
     state.busyAction = 'storage';
     flushRender({ sidebar: false, serviceAlert: false, main: true, resetScroll: false });
@@ -760,7 +817,7 @@ async function handleAction(action: string) {
 
   if (action === 'copy-diagnostics') {
     const diag = {
-      appVersion: state.runtimeInfo?.appVersion || '0.1.3',
+      appVersion: state.runtimeInfo?.appVersion || '0.1.4',
       mode: uiCapabilities.mode,
       platform: state.status?.platform || state.runtimeInfo?.platform || 'unknown',
       readOnlyMode: state.status?.readOnlyMode ?? state.runtimeInfo?.readOnlyMode ?? true,
@@ -828,6 +885,8 @@ function renderViewContent(): string {
         status: state.status,
         runtimeInfo: state.runtimeInfo,
         theme: state.theme,
+        pricingStatus: state.pricingStatus,
+        busyAction: state.busyAction,
         capabilities: uiCapabilities,
       });
     case 'about':

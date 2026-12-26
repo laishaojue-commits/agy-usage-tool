@@ -15,6 +15,10 @@ export const ALLOWED_BACKEND_MODULES = new Set([
   'usage-scanner.js', 'usage-types.js',
 ]);
 
+export const FETCH_ALLOWED_MODULES = new Set([
+  'usage-pricing.js',
+]);
+
 const BUILTINS = new Set([
   'node:crypto', 'node:fs', 'node:fs/promises', 'node:os', 'node:path',
   'node:sqlite', 'node:url', 'node:worker_threads', 'node:async_hooks', 'node:util',
@@ -25,6 +29,7 @@ export async function inspectPluginBackend(distDir, entryPath) {
   const pending = new Set([...entry.matchAll(/importBackend\('([^']+)'\)/g)].map((m) => m[1]));
   for (const file of pending) {
     if (!ALLOWED_BACKEND_MODULES.has(file)) throw Error('Plugin dependency not allowlisted: ' + file);
+    const allowFetch = FETCH_ALLOWED_MODULES.has(file);
     const source = ts.createSourceFile(file, await readFile(join(distDir, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
     const add = (specifier) => {
       if (specifier.startsWith('.')) pending.add(posix.normalize(posix.join(posix.dirname(file), specifier)));
@@ -32,14 +37,20 @@ export async function inspectPluginBackend(distDir, entryPath) {
     };
     function visit(node) {
       if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) add(node.moduleSpecifier.text);
+      if (!allowFetch && ts.isPropertyAccessExpression(node) && node.name.text === 'fetch') {
+        throw Error('Forbidden plugin backend fetch access: ' + file);
+      }
       if (ts.isCallExpression(node)) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
           const target = node.arguments[0];
           if (!target || !ts.isStringLiteral(target)) throw Error('Dynamic plugin import: ' + file);
           add(target.text);
         }
-        if (ts.isIdentifier(node.expression) && ['fetch', 'require', 'eval'].includes(node.expression.text)) {
-          throw Error('Forbidden plugin backend call: ' + file);
+        if (ts.isIdentifier(node.expression)) {
+          const callee = node.expression.text;
+          if (callee === 'require' || callee === 'eval' || (callee === 'fetch' && !allowFetch)) {
+            throw Error('Forbidden plugin backend call: ' + file);
+          }
         }
       }
       if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Worker') {

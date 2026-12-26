@@ -3594,16 +3594,17 @@ export class ConversationMetricsEngine {
   private sniffDirListCache: { dirMtimeMs: number; dbEntries: Array<{ file: string; id: string }> } | null = null;
   private sniffInFlight: Promise<Array<{ id: string; mtimeMs: number }>> | null = null;
 
-  constructor(options?: { geminiDir?: string; conversationsDir?: string; stateDir?: string }) {
+  constructor(options?: { geminiDir?: string; conversationsDir?: string; stateDir?: string; pricingDataDir?: string }) {
     const baseGemini = options?.geminiDir ?? join(homedir(), '.gemini');
     this.conversationsDir =
       options?.conversationsDir ?? join(baseGemini, 'antigravity', 'conversations');
     this.summariesDbPath = join(dirname(this.conversationsDir), 'conversation_summaries.db');
-    const cleanStateDir = typeof options?.stateDir === 'string' && options.stateDir.trim()
-      ? options.stateDir.trim()
-      : null;
-    this.remotePricingCachePath = cleanStateDir ? join(cleanStateDir, 'remote_pricing.json') : null;
-    this.pricingCachePath = cleanStateDir ? join(cleanStateDir, 'api_pricing.json') : null;
+    const cleanPricingDir =
+      typeof options?.pricingDataDir === 'string' && options.pricingDataDir.trim()
+        ? options.pricingDataDir.trim()
+        : (typeof options?.stateDir === 'string' && options.stateDir.trim() ? options.stateDir.trim() : null);
+    this.remotePricingCachePath = cleanPricingDir ? join(cleanPricingDir, 'remote_pricing.json') : null;
+    this.pricingCachePath = cleanPricingDir ? join(cleanPricingDir, 'api_pricing.json') : null;
   }
 
   public invalidatePricingCache(): void {
@@ -4860,6 +4861,7 @@ export class ConversationMetricsEngine {
 
   public clearCache(): void {
     this.cache.clear();
+    this.invalidatePricingCache();
     this.verifiedSniffedChildrenByDb.clear();
     this.recentActiveChildUntilByDb.clear();
     this.coldSniffedByDb.clear();
